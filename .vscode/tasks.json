@@ -1,0 +1,22 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Build Android APK (EAS Preview)",
+			"type": "shell",
+			"command": "npx",
+			"args": [
+				"eas-cli@latest",
+				"build",
+				"--platform",
+				"android",
+				"--profile",
+				"preview",
+				"--non-interactive"
+			],
+			"isBackground": true,
+			"problemMatcher": [],
+			"group": "build"
+		}
+	]
+}

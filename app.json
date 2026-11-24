@@ -1,8 +1,9 @@
 {
   "expo": {
-    "name": "exhibit",
-    "slug": "exhibit",
+    "name": "ExhibitVision",
+    "slug": "exhibit-vision",
     "version": "1.0.0",
+    "scheme": "exhibitvision",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
@@ -10,16 +11,44 @@
       "supportsTablet": true
     },
     "android": {
+      "package": "com.exhibitvision.app",
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "permissions": [
+        "android.permission.CAMERA"
+      ]
     },
     "web": {
       "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-secure-store",
+      "expo-router",
+      "expo-status-bar",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow ExhibitVision to use the camera to capture your registration selfie.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false,
+          "barcodeScannerEnabled": false
+        }
+      ]
+    ],
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "4134a42e-7da2-47cd-b2ce-24e0070cfb2d"
+      }
     }
   }
 }

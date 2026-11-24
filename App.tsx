@@ -1,0 +1,2465 @@
+import { StatusBar } from 'expo-status-bar';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CameraView, useCameraPermissions } from 'expo-camera';
+import {
+  ActivityIndicator,
+  Alert,
+  KeyboardAvoidingView,
+  Image,
+  Modal,
+  Platform,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import type { TextInputInstance } from 'react-native';
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { File, UploadType } from 'expo-file-system';
+import type { ManagementSection } from './src/ManagementScreen';
+import {
+  ApiError,
+  clearSession,
+  apiAssetUrl,
+  getApiUrl,
+  readSession,
+  request,
+  Camera,
+  CountEvent,
+  Session,
+  Shop,
+  ShopAnalytics,
+  VenueAnalytics,
+  writeSession,
+} from './src/api';
+import ManagementScreen from './src/ManagementScreen';
+import GalleryImageScreen from './src/GalleryImageScreen';
+import StallsScreen from './src/StallsScreen';
+
+const colors = {
+  ink: '#15221E',
+  muted: '#718078',
+  green: '#176B52',
+  greenDark: '#104B3B',
+  mint: '#E8F4EE',
+  canvas: '#F5F7F4',
+  white: '#FFFFFF',
+  line: '#E6EBE7',
+  orange: '#DC8A45',
+  red: '#C45A50',
+};
+
+type DashboardData =
+  | { kind: 'venue'; value: VenueAnalytics }
+  | { kind: 'shop'; value: ShopAnalytics }
+  | { kind: 'customer'; value: unknown; visits: unknown[] }
+  | { kind: 'unassigned'; shops: Shop[] };
+
+type AppTab = 'home' | 'stalls' | 'gallery' | 'activity' | 'profile';
+
+export default function App() {
+  return (
+    <SafeAreaProvider>
+      <AppContent />
+    </SafeAreaProvider>
+  );
+}
+
+function AppContent() {
+  const [session, setSession] = useState<Session | null>(null);
+  const [booting, setBooting] = useState(true);
+  const [email, setEmail] = useState('superadmin@exhibit.com');
+  const [password, setPassword] = useState('');
+  const [fullName, setFullName] = useState('');
+  const [profilePhotoUri, setProfilePhotoUri] = useState('');
+  const [registrationVisible, setRegistrationVisible] = useState(false);
+  const [signingIn, setSigningIn] = useState(false);
+  const [loginError, setLoginError] = useState('');
+  const [dashboard, setDashboard] = useState<DashboardData | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [action, setAction] = useState<'ENTRY' | 'EXIT' | 'RESET' | null>(null);
+  const [dashboardError, setDashboardError] = useState('');
+  const [selectedTab, setSelectedTab] = useState<AppTab>('home');
+  const [managementVisible, setManagementVisible] = useState(false);
+  const [managementSection, setManagementSection] = useState<ManagementSection>('shops');
+  const [managementOwnersOnly, setManagementOwnersOnly] = useState(false);
+  const [managementCreateOnMount, setManagementCreateOnMount] = useState(false);
+
+  const loadDashboard = useCallback(async (activeSession: Session, showSpinner = true) => {
+    if (showSpinner) setLoading(true);
+    setDashboardError('');
+    try {
+      if (activeSession.role === 'customer') {
+        const [value, visitResponse] = await Promise.all([
+          request<unknown>('/api/v1/customers/me', activeSession.access_token),
+          request<unknown>('/api/v1/customers/me/visits', activeSession.access_token),
+        ]);
+        const visits = readCustomerVisits(visitResponse);
+        setDashboard({ kind: 'customer', value, visits });
+        return;
+      }
+      if (activeSession.role === 'superadmin') {
+        const result = await request<VenueAnalytics>('/api/v1/analytics/venue', activeSession.access_token);
+        setDashboard({ kind: 'venue', value: result });
+        return;
+      }
+
+      const shops = await request<Shop[]>('/api/v1/shops', activeSession.access_token);
+      const assignedShopId = activeSession.shop_id ?? shops[0]?.id;
+      if (assignedShopId === undefined) {
+        setDashboard({ kind: 'unassigned', shops });
+        return;
+      }
+      const result = await request<ShopAnalytics>(
+        `/api/v1/analytics/shops/${assignedShopId}`,
+        activeSession.access_token,
+      );
+      setDashboard({ kind: 'shop', value: result });
+    } catch (error) {
+      setDashboardError(error instanceof Error ? error.message : 'Unable to load analytics.');
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const restore = async () => {
+      try {
+        const saved = await readSession();
+        if (!active || !saved) return;
+        let profile: {
+          email: string;
+          full_name: string;
+          role: Session['role'];
+          shop_id: number | null;
+        };
+        try {
+          profile = await request('/api/v1/auth/me', saved.access_token);
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 401) {
+            await clearSession();
+            return;
+          }
+          if (!active) return;
+          setSession(saved);
+          setDashboardError(error instanceof Error ? error.message : 'Unable to verify your saved session.');
+          return;
+        }
+        const restored = { ...saved, ...profile };
+        if (!active) return;
+        setSession(restored);
+        void loadDashboard(restored);
+      } catch {
+        await clearSession();
+      } finally {
+        if (active) setBooting(false);
+      }
+    };
+    void restore();
+    return () => {
+      active = false;
+    };
+  }, [loadDashboard]);
+
+  useEffect(() => {
+    if (!session) return;
+    const timer = setInterval(() => {
+      void loadDashboard(session, false);
+    }, 30000);
+    return () => clearInterval(timer);
+  }, [session, loadDashboard]);
+
+  const signIn = async () => {
+    if (!email.trim() || !password) {
+      setLoginError('Enter your email address and password.');
+      return;
+    }
+    setSigningIn(true);
+    setLoginError('');
+    const startedAt = Date.now();
+    if (__DEV__) {
+      console.info('[ExhibitVision:login] Attempt started');
+    }
+    try {
+      const result = await request<Session>('/api/v1/auth/login', undefined, {
+        method: 'POST',
+        body: JSON.stringify({ email: email.trim(), password }),
+      });
+      if (__DEV__) {
+        console.info('[ExhibitVision:login] Succeeded', {
+          role: result.role,
+          assignedToShop: result.shop_id !== null,
+          durationMs: Date.now() - startedAt,
+        });
+      }
+      await writeSession(result);
+      setSession(result);
+      setPassword('');
+      await loadDashboard(result);
+    } catch (error) {
+      if (__DEV__) {
+        console.warn('[ExhibitVision:login] Failed', {
+          message: error instanceof Error ? error.message : 'Unknown error',
+          durationMs: Date.now() - startedAt,
+        });
+      }
+      setLoginError(error instanceof Error ? error.message : 'Could not sign in. Please try again.');
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const registerCustomer = async () => {
+    if (!fullName.trim() || !email.trim() || !password || !profilePhotoUri) {
+      setLoginError('Enter your name, email, password, and selfie photo.');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+      setLoginError('Enter a valid email address.');
+      return;
+    }
+    if (password.length < 6) {
+      setLoginError('Password must be at least 6 characters.');
+      return;
+    }
+    setSigningIn(true);
+    setLoginError('');
+    try {
+      let result: Session;
+      if (Platform.OS === 'web') {
+        const photoResponse = await fetch(profilePhotoUri);
+        const photoBlob = await photoResponse.blob();
+        const form = new FormData();
+        form.append('full_name', fullName.trim());
+        form.append('email', email.trim());
+        form.append('password', password);
+        form.append('profile_photo', photoBlob, 'profile.jpg');
+        result = await request<Session>('/api/v1/customers/register', undefined, {
+          method: 'POST',
+          body: form,
+        });
+      } else {
+        const profilePhoto = new File(profilePhotoUri);
+        const upload = profilePhoto.createUploadTask(`${getApiUrl()}/api/v1/customers/register`, {
+          uploadType: UploadType.MULTIPART,
+          httpMethod: 'POST',
+          fieldName: 'profile_photo',
+          mimeType: 'image/jpeg',
+          parameters: {
+            full_name: fullName.trim(),
+            email: email.trim(),
+            password,
+          },
+        });
+        const response = await upload.uploadAsync();
+        let payload: unknown = response.body;
+        if (response.body) {
+          try {
+            payload = JSON.parse(response.body);
+          } catch {
+            payload = response.body;
+          }
+        }
+        if (response.status < 200 || response.status >= 300) {
+          const detail = typeof payload === 'object' && payload !== null && 'detail' in payload
+            ? (payload as { detail?: unknown }).detail
+            : payload;
+          throw new Error(typeof detail === 'string' ? detail : 'Could not register your account.');
+        }
+        if (typeof payload !== 'object' || payload === null) {
+          throw new Error('The server returned an invalid registration response.');
+        }
+        result = payload as Session;
+      }
+      await writeSession(result);
+      setSession(result);
+      setRegistrationVisible(false);
+      setPassword('');
+      setFullName('');
+      setProfilePhotoUri('');
+      await loadDashboard(result);
+    } catch (error) {
+      setLoginError(error instanceof Error ? error.message : 'Could not register your account.');
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const signOut = async () => {
+    await clearSession();
+    setSession(null);
+    setDashboard(null);
+    setDashboardError('');
+    setSelectedTab('home');
+    setManagementVisible(false);
+    setRegistrationVisible(false);
+    setFullName('');
+    setProfilePhotoUri('');
+  };
+
+  const deleteCustomerAccount = () => {
+    if (!session || session.role !== 'customer') return;
+    const deleteAccount = async () => {
+      try {
+        await request<void>('/api/v1/customers/me', session.access_token, { method: 'DELETE' });
+      } catch (deleteError) {
+        Alert.alert(
+          'Could not delete account',
+          deleteError instanceof Error ? deleteError.message : 'Please try again.',
+        );
+        return;
+      }
+
+      try {
+        await signOut();
+      } catch (signOutError) {
+        Alert.alert(
+          'Account deleted',
+          signOutError instanceof Error
+            ? `The account was deleted, but this device could not clear the saved session: ${signOutError.message}`
+            : 'The account was deleted, but this device could not clear the saved session.',
+        );
+      }
+    };
+
+    Alert.alert(
+      'Delete your account?',
+      'Your customer account will be permanently deleted. This cannot be undone.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete account',
+          style: 'destructive',
+          onPress: () => void deleteAccount(),
+        },
+      ],
+    );
+  };
+
+  const showManagement = (section: ManagementSection, ownersOnly = false, createOnMount = false) => {
+    setManagementSection(section);
+    setManagementOwnersOnly(ownersOnly);
+    setManagementCreateOnMount(createOnMount);
+    setManagementVisible(true);
+  };
+
+  const refresh = async () => {
+    if (!session) return;
+    setRefreshing(true);
+    await loadDashboard(session, false);
+  };
+
+  const sendManualEvent = async (eventType: 'ENTRY' | 'EXIT') => {
+    if (!session || dashboard?.kind !== 'shop') return;
+    setAction(eventType);
+    try {
+      await request(`/api/v1/ingest/shops/${dashboard.value.shop_id}/manual-event`, session.access_token, {
+        method: 'POST',
+        body: JSON.stringify({ event_type: eventType, count: 1 }),
+      });
+      await loadDashboard(session, false);
+    } catch (error) {
+      Alert.alert('Count not recorded', error instanceof Error ? error.message : 'Please try again.');
+    } finally {
+      setAction(null);
+    }
+  };
+
+  const resetOccupancy = async () => {
+    if (!session || dashboard?.kind !== 'shop') return;
+    Alert.alert('Reset occupancy?', 'This sets the current stall occupancy to zero.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Reset',
+        style: 'destructive',
+        onPress: () => {
+          setAction('RESET');
+          void request(`/api/v1/shops/${dashboard.value.shop_id}/reset-occupancy`, session.access_token, {
+            method: 'POST',
+            body: JSON.stringify({ new_occupancy: 0, reason: 'Manual reset from mobile app' }),
+          }).then(() => loadDashboard(session, false)).catch((error: unknown) => {
+            Alert.alert('Reset failed', error instanceof Error ? error.message : 'Please try again.');
+          }).finally(() => setAction(null));
+        },
+      },
+    ]);
+  };
+
+  const today = useMemo(() => new Intl.DateTimeFormat(undefined, {
+    weekday: 'long',
+    month: 'long',
+    day: 'numeric',
+  }).format(new Date()), []);
+
+  if (booting) {
+    return <LoadingScreen />;
+  }
+
+  if (!session) {
+    return (
+      <LoginScreen
+        email={email}
+        password={password}
+        fullName={fullName}
+        profilePhotoUri={profilePhotoUri}
+        registrationVisible={registrationVisible}
+        error={loginError}
+        loading={signingIn}
+        onAccountSelect={(role) => {
+          setEmail(role === 'superadmin' ? 'superadmin@exhibit.com' : 'owner@exhibit.com');
+          setPassword('');
+          setLoginError('');
+        }}
+        onEmailChange={setEmail}
+        onPasswordChange={setPassword}
+        onFullNameChange={setFullName}
+        onProfilePhotoChange={setProfilePhotoUri}
+        onRegistrationVisibleChange={setRegistrationVisible}
+        onSubmit={signIn}
+        onRegister={registerCustomer}
+      />
+    );
+  }
+
+  return (
+    <SafeAreaView style={styles.safeArea}>
+      <StatusBar style="dark" />
+      <View style={styles.tabContent}>
+        {selectedTab === 'profile' ? (
+          <ProfileScreen
+            session={session}
+            onLogout={() => void signOut()}
+            onProfileUpdated={async (updates: Partial<Pick<Session, 'full_name' | 'email' | 'profile_photo'>>) => {
+              const updatedSession = { ...session, ...updates };
+              setSession(updatedSession);
+              setDashboard((current) => current?.kind === 'customer'
+                ? { ...current, value: { ...(isRecord(current.value) ? current.value : {}), ...updates } }
+                : current);
+              await writeSession(updatedSession);
+            }}
+          />
+        ) : selectedTab === 'stalls' && !managementVisible ? (
+          <StallsScreen
+            session={session}
+            onManage={() => showManagement('shops')}
+            onManageOwners={() => showManagement('users', true)}
+            onAddStall={() => showManagement('shops', false, true)}
+          />
+        ) : selectedTab === 'gallery' ? (
+          <GalleryScreen session={session} onBack={() => setSelectedTab('home')} />
+        ) : selectedTab === 'activity' ? (
+          <RecentActivityScreen dashboard={dashboard} loading={loading} error={dashboardError} />
+        ) : managementVisible ? (
+          <ManagementScreen
+            key={`${managementSection}-${managementOwnersOnly}-${managementCreateOnMount}`}
+            session={session}
+            onClose={() => setManagementVisible(false)}
+            initialSection={managementSection}
+            ownersOnly={managementOwnersOnly}
+            openCreateOnMount={managementCreateOnMount}
+          />
+        ) : (
+          <ScrollView
+            contentContainerStyle={styles.page}
+            refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} tintColor={colors.green} />}
+          >
+            <View style={styles.header}>
+              <View style={styles.brandLine}>
+                <View style={styles.brandMark}><Text style={styles.brandGlyph}>E</Text></View>
+                <Text style={styles.brandName}>EXHIBIT<Text style={styles.brandAccent}>VISION</Text></Text>
+              </View>
+              <View style={styles.headerActions}>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setManagementVisible(true)}
+                  
+                >
+                  {/* <Text style={styles.galleryButtonText}>Manage</Text> */}
+                </Pressable>
+
+
+
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setSelectedTab('gallery')}
+            
+                >
+                  {/* <Text style={styles.galleryButtonIcon}>▧</Text>
+                  <Text style={styles.galleryButtonText}>Gallery</Text> */}
+                </Pressable>
+                {/* <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Log out"
+                  onPress={() => void signOut()}
+                  style={styles.logoutButton}
+                >
+                  <Text style={styles.logoutButtonText}>Log out</Text>
+                </Pressable> */}
+              </View>
+            </View>
+
+            <View style={styles.greeting}>
+              <Text style={styles.dateText}>{today.toUpperCase()}</Text>
+              <Text style={styles.title}>Good to see you, {session.full_name.split(' ')[0]}.</Text>
+              <Text style={styles.subtitle}>
+                {session.role === 'customer'
+                  ? 'Your exhibition pass and visit history.'
+                  : session.role === 'superadmin'
+                    ? 'Your venue at a glance.'
+                    : 'Here is what is happening at your stall.'}
+              </Text>
+            </View>
+
+            <View style={styles.liveLine}>
+              <View style={styles.liveDot} />
+              <Text style={styles.liveLabel}>{session.role === 'customer' ? 'CUSTOMER PASS' : 'LIVE OVERVIEW'}</Text>
+              <Text style={styles.pullHint}>Pull down to refresh</Text>
+            </View>
+
+            {dashboardError ? (
+              <View style={styles.errorBanner}>
+                <Text style={styles.errorTitle}>Could not refresh data</Text>
+                <Text style={styles.errorText}>{dashboardError}</Text>
+                <Pressable onPress={() => void loadDashboard(session)}><Text style={styles.retryText}>Try again</Text></Pressable>
+              </View>
+            ) : null}
+
+            {loading && !dashboard ? (
+              <View style={styles.loadingPanel}><ActivityIndicator color={colors.green} /><Text style={styles.muted}>Loading your analytics…</Text></View>
+            ) : dashboard?.kind === 'venue' ? (
+              <VenueDashboard analytics={dashboard.value} />
+            ) : dashboard?.kind === 'shop' ? (
+              <ShopDashboard
+                analytics={dashboard.value}
+                action={action}
+                onManualEvent={sendManualEvent}
+                onReset={resetOccupancy}
+              />
+            ) : dashboard?.kind === 'unassigned' ? (
+              <View style={styles.emptyCard}>
+                <Text style={styles.emptyTitle}>No stall assigned yet</Text>
+                <Text style={styles.muted}>Your account is active, but it is not linked to a stall. Ask your venue administrator to assign one.</Text>
+              </View>
+            ) : dashboard?.kind === 'customer' ? (
+              <CustomerProfileCard
+                profile={dashboard.value}
+                visits={dashboard.visits}
+                fallbackPhoto={session.profile_photo}
+                refreshing={refreshing}
+                onRefresh={() => void refresh()}
+                onDeleteAccount={deleteCustomerAccount}
+              />
+            ) : null}
+
+            <Text style={styles.footerText}>ExhibitVision · Customer traffic analytics</Text>
+          </ScrollView>
+        )}
+      </View>
+      <BottomTabBar
+        selectedTab={selectedTab}
+        role={session.role}
+        onSelect={(tab) => {
+          setSelectedTab(tab);
+          setManagementVisible(false);
+        }}
+      />
+    </SafeAreaView>
+  );
+}
+
+function BottomTabBar({
+  selectedTab,
+  role,
+  onSelect,
+}: {
+  selectedTab: AppTab;
+  role: Session['role'];
+  onSelect: (tab: AppTab) => void;
+}) {
+  const tabs: { id: AppTab; label: string; icon: string }[] = [
+    { id: 'home', label: 'Home', icon: '⌂' },
+    ...(role === 'customer' ? [] : [
+      { id: 'stalls' as AppTab, label: role === 'superadmin' ? 'Stalls' : 'Stall', icon: '▦' },
+      { id: 'gallery' as AppTab, label: 'Gallery', icon: '▧' },
+      { id: 'activity' as AppTab, label: 'Activity', icon: '◷' },
+    ]),
+    { id: 'profile', label: 'Profile', icon: '◉' },
+  ];
+
+  return (
+    <View style={styles.bottomTabBar}>
+      {tabs.map((tab) => {
+        const selected = selectedTab === tab.id;
+        return (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ selected }}
+            onPress={() => onSelect(tab.id)}
+            key={tab.id}
+            style={styles.bottomTab}
+          >
+            <Text style={[styles.bottomTabIcon, selected && styles.bottomTabSelected]}>{tab.icon}</Text>
+            <Text style={[styles.bottomTabLabel, selected && styles.bottomTabSelected]}>{tab.label}</Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+function CustomerProfileCard({
+  profile,
+  visits,
+  fallbackPhoto,
+  refreshing,
+  onRefresh,
+  onDeleteAccount,
+}: {
+  profile: unknown;
+  visits: unknown[];
+  fallbackPhoto?: string | null;
+  refreshing: boolean;
+  onRefresh: () => void;
+  onDeleteAccount: () => void;
+}) {
+  const data = isRecord(profile) ? profile : {};
+  const name = typeof data.full_name === 'string' ? data.full_name : 'Customer';
+  const email = typeof data.email === 'string' ? data.email : '';
+  const verified = data.face_verified === true;
+  const photoPath = typeof data.profile_photo === 'string'
+    ? data.profile_photo
+    : typeof data.profile_photo_url === 'string'
+      ? data.profile_photo_url
+      : typeof data.photo_url === 'string'
+        ? data.photo_url
+        : typeof data.image_url === 'string'
+          ? data.image_url
+          : fallbackPhoto;
+  const visitRows = useMemo(() => buildCustomerVisitRows(visits), [visits]);
+  const stallsVisited = getFirstNumber(data, ['stalls_visited', 'unique_stalls_visited', 'shops_visited', 'total_stalls_visited'])
+    ?? visitRows.length;
+  const totalCheckIns = getFirstNumber(data, ['total_check_ins', 'total_checkins', 'total_check_in_count', 'check_in_count', 'total_visits'])
+    ?? visitRows.reduce((total, visit) => total + visit.checkInCount, 0);
+  const registeredAt = formatCustomerTime(getFirstString(data, ['registered_at', 'registration_date', 'created_at']));
+
+  return (
+    <View style={styles.customerDashboard}>
+        <View style={styles.customerProfileCard}>
+          <View style={styles.customerProfileTop}>
+          {photoPath ? (
+            <Image
+              resizeMode="contain"
+              source={{ uri: apiAssetUrl(photoPath) }}
+              style={styles.customerPhoto}
+            />
+          ) : (
+            <View style={[styles.customerPhoto, styles.customerPhotoFallback]}>
+              <Text style={styles.customerPhotoFallbackText}>{name.slice(0, 1).toUpperCase()}</Text>
+            </View>
+          )}
+          <View style={styles.customerIdentity}>
+            <View style={styles.customerNameRow}>
+              <Text style={styles.customerName}>{name}</Text>
+              <Text style={[styles.customerPassBadge, !verified && styles.customerPassBadgePending]}>
+                {verified ? 'Verified Customer Pass' : 'Customer Pass'}
+              </Text>
+            </View>
+            {email ? <Text style={styles.customerEmail}>{email}</Text> : null}
+            <Text style={styles.customerBiometrics}>
+              {verified
+                ? 'Biometrics active · ArcFace + AdaFace + FaceNet + MagFace'
+                : 'Biometric verification pending'}
+            </Text>
+            {registeredAt ? <Text style={styles.customerRegistered}>Registered: {registeredAt}</Text> : null}
+          </View>
+        </View>
+        <View style={styles.customerStatsRow}>
+          <View style={styles.customerStatCard}>
+            <Text style={styles.customerStatLabel}>STALLS VISITED</Text>
+            <Text style={styles.customerStatValue}>{stallsVisited}</Text>
+          </View>
+          <View style={styles.customerStatCard}>
+            <Text style={styles.customerStatLabel}>TOTAL CHECK-INS</Text>
+            <Text style={[styles.customerStatValue, styles.customerCheckInValue]}>{totalCheckIns}</Text>
+          </View>
+        </View>
+      </View>
+
+      <View style={styles.customerActivityCard}>
+        <View style={styles.customerActivityHeader}>
+          <View>
+            <Text style={styles.customerActivityTitle}>My Exhibition Activity &amp; Visited Stalls</Text>
+            <Text style={styles.customerActivitySubtitle}>Your recorded visits across exhibition cameras</Text>
+          </View>
+          <View style={styles.customerActivityActions}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Refresh customer visits"
+              disabled={refreshing}
+              onPress={onRefresh}
+              style={[styles.customerRefreshButton, refreshing && styles.customerActionDisabled]}
+            >
+              {refreshing
+                ? <ActivityIndicator size="small" color={colors.green} />
+                : <Text style={styles.customerRefreshText}>Refresh</Text>}
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Delete customer account"
+              onPress={onDeleteAccount}
+              style={styles.customerDeleteButton}
+            >
+              <Text style={styles.customerDeleteText}>Delete account</Text>
+            </Pressable>
+          </View>
+        </View>
+        <View style={styles.customerVisitHeading}>
+          <Text style={styles.customerVisitHeadingText}>VISITED STALLS</Text>
+          <Text style={styles.sectionMeta}>{visitRows.length} STALLS · {totalCheckIns} CHECK-INS</Text>
+        </View>
+        {visitRows.length ? visitRows.map((visit) => (
+          <View key={visit.key} style={styles.customerVisitCard}>
+            <View style={styles.customerVisitTopRow}>
+              <View style={styles.customerVisitName}>
+                <Text numberOfLines={1} style={styles.customerVisitTitle}>{visit.stall}</Text>
+                {visit.stallCode ? <Text style={styles.customerVisitCode}>{visit.stallCode}</Text> : null}
+              </View>
+              <Text style={styles.customerVisitCount}>
+                {visit.checkInCount} {visit.checkInCount === 1 ? 'visit' : 'visits'}
+              </Text>
+            </View>
+            <View style={styles.customerVisitDetails}>
+              <View style={styles.customerVisitTimes}>
+                <View style={styles.customerVisitTime}>
+                  <Text style={styles.customerVisitLabel}>FIRST SEEN</Text>
+                  <Text numberOfLines={2} style={styles.customerVisitValue}>
+                    {formatCustomerTime(visit.firstSeen) || '—'}
+                  </Text>
+                </View>
+                <View style={styles.customerVisitTime}>
+                  <Text style={styles.customerVisitLabel}>LAST SEEN</Text>
+                  <Text numberOfLines={2} style={styles.customerVisitValue}>
+                    {formatCustomerTime(visit.lastSeen) || '—'}
+                  </Text>
+                </View>
+              </View>
+              {visit.snapshot ? (
+                <Image
+                  accessibilityLabel={`${visit.stall} camera snapshot`}
+                  resizeMode="cover"
+                  source={{ uri: apiAssetUrl(visit.snapshot) }}
+                  style={styles.customerVisitSnapshot}
+                />
+              ) : null}
+            </View>
+          </View>
+        )) : <Text style={styles.customerEmptyVisits}>No exhibition visits recorded yet.</Text>}
+      </View>
+    </View>
+  );
+}
+
+type CustomerVisitRow = {
+  key: string;
+  stall: string;
+  stallCode: string;
+  checkInCount: number;
+  firstSeen: string;
+  lastSeen: string;
+  snapshot: string | null;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function getFirstString(record: Record<string, unknown>, keys: string[]): string | null {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'string' && value.trim()) return value;
+  }
+  return null;
+}
+
+function getFirstNumber(record: Record<string, unknown>, keys: string[]): number | null {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string' && value.trim() && Number.isFinite(Number(value))) return Number(value);
+  }
+  return null;
+}
+
+function readCustomerVisits(response: unknown, depth = 0): unknown[] {
+  if (Array.isArray(response)) return response;
+  if (!isRecord(response) || depth >= 4) {
+    throw new Error('The server returned customer visits in an unexpected format.');
+  }
+
+  for (const key of ['visits', 'visit_history', 'history', 'items', 'results', 'records', 'checkins', 'check_ins', 'data']) {
+    if (key in response) return readCustomerVisits(response[key], depth + 1);
+  }
+
+  throw new Error('The server returned customer visits in an unexpected format.');
+}
+
+function readProfileRecord(response: unknown): Record<string, unknown> {
+  const profile = isRecord(response) && isRecord(response.data)
+    ? response.data
+    : isRecord(response) && isRecord(response.user)
+      ? response.user
+      : isRecord(response) && isRecord(response.profile)
+        ? response.profile
+        : response;
+  if (!isRecord(profile)) throw new Error('The server returned an invalid profile response.');
+  return profile;
+}
+
+async function uploadCustomerProfilePhoto(uri: string, accessToken: string): Promise<unknown> {
+  if (Platform.OS === 'web') {
+    const photoResponse = await fetch(uri);
+    if (!photoResponse.ok) throw new Error('Could not read the captured profile photo.');
+    const formData = new FormData();
+    formData.append('profile_photo', await photoResponse.blob(), 'profile.jpg');
+    return request<unknown>('/api/v1/customers/me', accessToken, {
+      method: 'PATCH',
+      body: formData,
+    });
+  }
+
+  const photoFile = new File(uri);
+  const response = await photoFile.createUploadTask(`${getApiUrl()}/api/v1/customers/me`, {
+    uploadType: UploadType.MULTIPART,
+    httpMethod: 'PATCH',
+    fieldName: 'profile_photo',
+    mimeType: 'image/jpeg',
+    headers: { Authorization: `Bearer ${accessToken}` },
+  }).uploadAsync();
+  let payload: unknown = response.body;
+  if (response.body) {
+    try {
+      payload = JSON.parse(response.body);
+    } catch {
+      payload = response.body;
+    }
+  }
+  if (response.status < 200 || response.status >= 300) {
+    const detail = isRecord(payload) ? payload.detail : null;
+    const message = typeof detail === 'string'
+      ? detail
+      : Array.isArray(detail)
+        ? detail.map((item) => isRecord(item) ? getFirstString(item, ['msg']) ?? 'Invalid request' : 'Invalid request').join('\n')
+        : 'Could not update the customer profile photo.';
+    throw new Error(message);
+  }
+  return payload;
+}
+
+function buildCustomerVisitRows(visits: unknown[]): CustomerVisitRow[] {
+  const rows = new Map<string, CustomerVisitRow>();
+  visits.forEach((value, index) => {
+    const item = isRecord(value) ? value : {};
+    const shop = isRecord(item.shop) ? item.shop : {};
+    const stall = getFirstString(item, ['shop_name', 'stall_name', 'name'])
+      ?? getFirstString(shop, ['name', 'shop_name', 'stall_name'])
+      ?? `Stall visit ${index + 1}`;
+    const stallCode = getFirstString(item, ['stall_code', 'shop_code'])
+      ?? getFirstString(shop, ['stall_code', 'shop_code'])
+      ?? '';
+    const groupKey = String(item.shop_id ?? item.stall_id ?? shop.id ?? (stallCode || stall));
+    const firstSeen = getFirstString(item, ['first_seen', 'first_seen_at', 'first_visit', 'visit_time', 'timestamp', 'created_at']) ?? '';
+    const lastSeen = getFirstString(item, ['last_seen', 'last_seen_at', 'last_visit', 'visit_time', 'timestamp', 'created_at']) ?? '';
+    const snapshot = getFirstString(item, ['camera_snapshot', 'snapshot_url', 'snapshot', 'image_url', 'photo_url']);
+    const count = Math.max(0, getFirstNumber(item, ['checkin_count', 'check_in_count', 'visit_count', 'visits_count', 'total_check_ins', 'count']) ?? 1);
+    const existing = rows.get(groupKey);
+    if (!existing) {
+      rows.set(groupKey, { key: groupKey, stall, stallCode, checkInCount: count, firstSeen, lastSeen, snapshot });
+      return;
+    }
+
+    existing.checkInCount += count;
+    existing.firstSeen = chooseVisitTime(existing.firstSeen, firstSeen, 'earlier');
+    existing.lastSeen = chooseVisitTime(existing.lastSeen, lastSeen, 'later');
+    if (!existing.snapshot && snapshot) existing.snapshot = snapshot;
+  });
+  return [...rows.values()];
+}
+
+function chooseVisitTime(current: string, candidate: string, direction: 'earlier' | 'later'): string {
+  if (!current) return candidate;
+  if (!candidate) return current;
+  const currentTime = Date.parse(current);
+  const candidateTime = Date.parse(candidate);
+  if (!Number.isFinite(currentTime) || !Number.isFinite(candidateTime)) return current;
+  return direction === 'earlier'
+    ? candidateTime < currentTime ? candidate : current
+    : candidateTime > currentTime ? candidate : current;
+}
+
+function formatCustomerTime(value: string | null): string {
+  if (!value) return '';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+}
+
+function RecentActivityScreen({
+  dashboard,
+  loading,
+  error,
+}: {
+  dashboard: DashboardData | null;
+  loading: boolean;
+  error: string;
+}) {
+  const events = dashboard?.kind === 'shop' ? dashboard.value.recent_events : [];
+
+  return (
+    <ScrollView contentContainerStyle={styles.page}>
+      <View style={styles.activityHeader}>
+        <Text style={styles.dateText}>LATEST UPDATES</Text>
+        <Text style={styles.title}>Recent activity</Text>
+        <Text style={styles.subtitle}>Visitor entries and exits for your stall.</Text>
+      </View>
+      {error ? (
+        <View style={styles.errorBanner}>
+          <Text style={styles.errorTitle}>Could not load activity</Text>
+          <Text style={styles.errorText}>{error}</Text>
+        </View>
+      ) : loading && !dashboard ? (
+        <View style={styles.loadingPanel}><ActivityIndicator color={colors.green} /><Text style={styles.muted}>Loading activity…</Text></View>
+      ) : dashboard?.kind === 'venue' ? (
+        <View style={styles.emptyCard}>
+          <Text style={styles.emptyTitle}>Activity not available</Text>
+          <Text style={styles.muted}>Recent event details are available for stall accounts.</Text>
+        </View>
+      ) : dashboard?.kind === 'unassigned' ? (
+        <View style={styles.emptyCard}>
+          <Text style={styles.emptyTitle}>No stall assigned yet</Text>
+          <Text style={styles.muted}>Recent activity will appear once your account is linked to a stall.</Text>
+        </View>
+      ) : (
+        <ActivityEventList events={events} />
+      )}
+    </ScrollView>
+  );
+}
+
+function ActivityEventList({ events }: { events: CountEvent[] }) {
+  return (
+    <View style={styles.listCard}>
+      {events.length ? events.map((event, index) => (
+        <View key={event.id} style={[styles.eventRow, index > 0 && styles.rowBorder]}>
+          <View style={[styles.eventMark, event.event_type === 'EXIT' && styles.eventMarkExit]}>
+            <Text style={[styles.eventMarkText, event.event_type === 'EXIT' && styles.eventMarkTextExit]}>{event.event_type === 'ENTRY' ? '↑' : '↓'}</Text>
+          </View>
+          <View style={styles.shopInfo}>
+            <Text style={styles.shopName}>{event.event_type === 'ENTRY' ? 'Visitor entry' : 'Visitor exit'}</Text>
+            <Text style={styles.shopCode}>{new Date(event.timestamp).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</Text>
+          </View>
+          <Text style={styles.eventCount}>{event.count_delta > 0 ? '+' : ''}{event.count_delta}</Text>
+        </View>
+      )) : <Text style={styles.emptyInline}>No visitor events recorded today.</Text>}
+    </View>
+  );
+}
+
+function GalleryScreen({
+  session,
+  onBack,
+}: {
+  session: Session;
+  onBack: () => void;
+}) {
+  const [showFullGallery, setShowFullGallery] = useState(false);
+  const [galleryRefreshSignal, setGalleryRefreshSignal] = useState(0);
+  const [cameras, setCameras] = useState<Camera[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState('');
+
+  const loadCameras = useCallback(async (showRefreshIndicator = false) => {
+    if (showRefreshIndicator) setRefreshing(true);
+    setError('');
+    try {
+      const result = await request<Camera[]>('/api/v1/cameras', session.access_token);
+      setCameras(result);
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : 'Could not load camera status.');
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, [session.access_token]);
+
+  useEffect(() => {
+    if (showFullGallery) return;
+    void loadCameras();
+    const timer = setInterval(() => {
+      void loadCameras();
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [loadCameras, showFullGallery]);
+
+  return (
+    <View style={styles.gallerySafeArea}>
+      <View style={styles.galleryHeader}>
+        <Pressable
+          accessibilityLabel={showFullGallery ? 'Back to camera feeds' : 'Back to dashboard'}
+          accessibilityRole="button"
+          onPress={() => showFullGallery ? setShowFullGallery(false) : onBack()}
+          style={styles.galleryBack}
+        >
+          <Text style={styles.galleryBackText}>‹</Text>
+        </Pressable>
+        <View style={styles.galleryHeading}>
+          <Text style={styles.galleryTitle}>{showFullGallery ? 'All snapshots' : 'Camera feeds'}</Text>
+          <Text style={styles.gallerySubtitle}>{showFullGallery ? 'Image gallery' : 'Live camera status & previews'}</Text>
+        </View>
+        {showFullGallery ? (
+          <Pressable accessibilityRole="button" onPress={() => setGalleryRefreshSignal((value) => value + 1)} style={styles.galleryRefresh}>
+            <Text style={styles.galleryRefreshText}>Refresh</Text>
+          </Pressable>
+        ) : (
+          <Pressable accessibilityRole="button" onPress={() => void loadCameras(true)} style={styles.galleryRefresh}>
+            <Text style={styles.galleryRefreshText}>{refreshing ? 'Loading…' : 'Refresh'}</Text>
+          </Pressable>
+        )}
+      </View>
+      {showFullGallery ? (
+        <GalleryImageScreen session={session} refreshSignal={galleryRefreshSignal} />
+      ) : (
+        <ScrollView contentContainerStyle={styles.cameraFeedList} refreshControl={
+          <RefreshControl refreshing={refreshing} onRefresh={() => void loadCameras(true)} tintColor={colors.green} />
+        }>
+          {loading ? (
+            <View style={styles.cameraFeedMessage}><ActivityIndicator color={colors.green} /><Text style={styles.cameraFeedMuted}>Loading connected cameras…</Text></View>
+          ) : error ? (
+            <View style={styles.cameraFeedMessage}>
+              <Text style={styles.cameraFeedError}>{error}</Text>
+              <Pressable onPress={() => void loadCameras(true)}><Text style={styles.cameraFeedRetry}>Try again</Text></Pressable>
+            </View>
+          ) : cameras.length ? (
+            cameras.map((camera) => <CameraFeedCard key={camera.id} camera={camera} />)
+          ) : (
+            <View style={styles.cameraFeedMessage}><Text style={styles.cameraFeedMuted}>No cameras are registered for this account.</Text></View>
+          )}
+          <Pressable onPress={() => { setError(''); setShowFullGallery(true); }} style={styles.allSnapshotsButton}>
+            <Text style={styles.allSnapshotsText}>Browse all snapshots  →</Text>
+          </Pressable>
+        </ScrollView>
+      )}
+    </View>
+  );
+}
+
+function CameraFeedCard({ camera }: { camera: Camera }) {
+  const [imageError, setImageError] = useState(false);
+  const imageUrl = camera.last_frame_path ? apiAssetUrl(camera.last_frame_path) : null;
+  useEffect(() => setImageError(false), [imageUrl]);
+  const lastSeen = camera.last_seen
+    ? new Date(camera.last_seen).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    : 'No heartbeat yet';
+  const online = camera.status === 'ONLINE';
+
+  return (
+    <View style={styles.cameraFeedCard}>
+      <View style={styles.cameraFeedTitleRow}>
+        <View style={[styles.cameraFeedDot, !online && styles.cameraFeedDotOffline]} />
+        <Text numberOfLines={1} style={styles.cameraFeedName}>{camera.name}</Text>
+        <View style={[styles.cameraFeedStatus, !online && styles.cameraFeedStatusOffline]}>
+          <Text style={[styles.cameraFeedStatusText, !online && styles.cameraFeedStatusTextOffline]}>{camera.status}</Text>
+        </View>
+      </View>
+      <Text style={styles.cameraFeedMeta}>IP Address: <Text style={styles.cameraFeedMetaValue}>{camera.ip_address || 'Not reported'}</Text></Text>
+      <Text style={styles.cameraFeedMeta}>Last Heartbeat: <Text style={styles.cameraFeedMetaValue}>{lastSeen}</Text></Text>
+      <View style={styles.cameraPreview}>
+        <Text style={styles.cameraPreviewLabel}>LATEST CAPTURE PREVIEW</Text>
+        {imageUrl && !imageError ? (
+          <Image
+            accessibilityLabel={`${camera.name} latest capture`}
+            onError={() => setImageError(true)}
+            resizeMode="cover"
+            source={{ uri: imageUrl }}
+            style={styles.cameraPreviewImage}
+          />
+        ) : (
+          <View style={styles.cameraPreviewEmpty}>
+            <Text style={styles.cameraFeedMuted}>{imageError ? 'Preview could not be loaded.' : 'Waiting for the first camera capture.'}</Text>
+          </View>
+        )}
+      </View>
+    </View>
+  );
+}
+
+function LoadingScreen() {
+  return (
+    <SafeAreaView style={[styles.safeArea, styles.centered]}>
+      <StatusBar style="dark" />
+      <View style={styles.brandMark}><Text style={styles.brandGlyph}>E</Text></View>
+      <ActivityIndicator color={colors.green} style={styles.bootSpinner} />
+    </SafeAreaView>
+  );
+}
+
+function LoginScreen(props: {
+  email: string;
+  password: string;
+  fullName: string;
+  profilePhotoUri: string;
+  registrationVisible: boolean;
+  error: string;
+  loading: boolean;
+  onAccountSelect: (role: 'superadmin' | 'admin') => void;
+  onEmailChange: (value: string) => void;
+  onPasswordChange: (value: string) => void;
+  onFullNameChange: (value: string) => void;
+  onProfilePhotoChange: (value: string) => void;
+  onRegistrationVisibleChange: (visible: boolean) => void;
+  onSubmit: () => void;
+  onRegister: () => void;
+}) {
+  const [passwordVisible, setPasswordVisible] = useState(false);
+  const [registrationPasswordVisible, setRegistrationPasswordVisible] = useState(false);
+  const [cameraVisible, setCameraVisible] = useState(false);
+  const [cameraReady, setCameraReady] = useState(false);
+  const [capturingSelfie, setCapturingSelfie] = useState(false);
+  const [cameraError, setCameraError] = useState('');
+  const [selectedRole, setSelectedRole] = useState<'superadmin' | 'admin' | null>('superadmin');
+  const passwordInput = useRef<TextInputInstance>(null);
+  const cameraRef = useRef<CameraView>(null);
+  const [cameraPermission, requestCameraPermission] = useCameraPermissions();
+
+  const closeCamera = () => {
+    setCameraVisible(false);
+    setCameraReady(false);
+  };
+
+  const openCamera = async () => {
+    try {
+      const permission = cameraPermission?.granted
+        ? cameraPermission
+        : await requestCameraPermission();
+      if (!permission.granted) {
+        Alert.alert('Camera permission required', 'Allow camera access to capture your selfie.');
+        return;
+      }
+      setCameraError('');
+      setCameraReady(false);
+      setCameraVisible(true);
+    } catch (cameraPermissionError) {
+      Alert.alert(
+        'Camera unavailable',
+        cameraPermissionError instanceof Error ? cameraPermissionError.message : 'Could not request camera access.',
+      );
+    }
+  };
+
+  const captureSelfie = async () => {
+    if (!cameraRef.current || !cameraReady || capturingSelfie) return;
+    setCapturingSelfie(true);
+    try {
+      const picture = await cameraRef.current.takePictureAsync({ quality: 1 });
+      if (!picture.uri) throw new Error('The camera did not return an image.');
+      const uri = Platform.OS === 'web' && !picture.uri.startsWith('data:')
+        ? `data:image/jpeg;base64,${picture.uri}`
+        : picture.uri;
+      props.onProfilePhotoChange(uri);
+      closeCamera();
+    } catch (captureError) {
+      Alert.alert(
+        'Could not capture selfie',
+        captureError instanceof Error ? captureError.message : 'Please try taking the photo again.',
+      );
+    } finally {
+      setCapturingSelfie(false);
+    }
+  };
+
+  const selectAccount = (role: 'superadmin' | 'admin') => {
+    setSelectedRole(role);
+    props.onAccountSelect(role);
+    requestAnimationFrame(() => passwordInput.current?.focus());
+  };
+
+  return (
+    <View style={loginStyles.root}>
+      <StatusBar style="light" />
+      <KeyboardAvoidingView style={loginStyles.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+        <ScrollView
+          contentContainerStyle={loginStyles.scroll}
+          keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+          keyboardShouldPersistTaps="handled"
+          bounces={false}
+        >
+          {/* ── Hero header ── */}
+          <View style={loginStyles.hero}>
+            <SafeAreaView>
+              <View style={loginStyles.heroBrand}>
+                <View style={loginStyles.heroMark}><Text style={loginStyles.heroGlyph}>E</Text></View>
+                <Text style={loginStyles.heroAppName}>EXHIBIT<Text style={loginStyles.heroAppAccent}>VISION</Text></Text>
+              </View>
+              <Text style={loginStyles.heroTagline}>SMART VENUE INTELLIGENCE</Text>
+              <Text style={loginStyles.heroHeadline}>Every visit{'\n'}counts.</Text>
+              <Text style={loginStyles.heroSub}>Sign in to see your visitor traffic, occupancy and stall performance.</Text>
+            </SafeAreaView>
+            {/* decorative dots */}
+            <View style={loginStyles.decoRow}>
+              {[0.12, 0.18, 0.10, 0.22, 0.08, 0.15, 0.20].map((o, i) => (
+                <View key={i} style={[loginStyles.decoDot, { opacity: o }]} />
+              ))}
+            </View>
+          </View>
+
+          {/* ── Form card ── */}
+          <View style={loginStyles.formCard}>
+            {/* Account selector */}
+            {/* <Text style={loginStyles.sectionLabel}>SELECT ACCOUNT TYPE</Text>
+            <View style={loginStyles.roleRow}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ selected: selectedRole === 'superadmin' }}
+                onPress={() => selectAccount('superadmin')}
+                style={[loginStyles.roleChip, selectedRole === 'superadmin' && loginStyles.roleSuperadmin]}
+              >
+                <Text style={loginStyles.roleEmoji}>👑</Text>
+                <View>
+                  <Text style={[loginStyles.roleTitle, selectedRole === 'superadmin' && loginStyles.roleTitleActiveSA]}>Superadmin</Text>
+                  <Text style={loginStyles.roleHint}>Venue-wide overview</Text>
+                </View>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ selected: selectedRole === 'admin' }}
+                onPress={() => selectAccount('admin')}
+                style={[loginStyles.roleChip, selectedRole === 'admin' && loginStyles.roleOwner]}
+              >
+                <Text style={loginStyles.roleEmoji}>🏬</Text>
+                <View>
+                  <Text style={[loginStyles.roleTitle, selectedRole === 'admin' && loginStyles.roleTitleActiveOwner]}>Stall Owner</Text>
+                  <Text style={loginStyles.roleHint}>Your stall analytics</Text>
+                </View>
+              </Pressable>
+            </View> */}
+
+            {/* Email */}
+            <Text style={loginStyles.fieldLabel}>EMAIL ADDRESS</Text>
+            <View style={loginStyles.inputWrap}>
+              <Text style={loginStyles.inputIcon}>✉</Text>
+              <TextInput
+                autoCapitalize="none"
+                autoComplete="username"
+                keyboardType="email-address"
+                onSubmitEditing={() => passwordInput.current?.focus()}
+                onChangeText={(value) => {
+                  props.onEmailChange(value);
+                  if (value !== (selectedRole === 'superadmin' ? 'superadmin@exhibit.com' : 'owner@exhibit.com')) {
+                    setSelectedRole(null);
+                  }
+                }}
+                placeholder="you@company.com"
+                placeholderTextColor="#A4AEA7"
+                returnKeyType="next"
+                style={loginStyles.inputField}
+                textContentType="username"
+                value={props.email}
+              />
+            </View>
+
+            {/* Password */}
+            <Text style={[loginStyles.fieldLabel, { marginTop: 18 }]}>PASSWORD</Text>
+            <View style={loginStyles.inputWrap}>
+              <Text style={loginStyles.inputIcon}>🔒</Text>
+              <TextInput
+                autoComplete="current-password"
+                importantForAutofill="yes"
+                onChangeText={props.onPasswordChange}
+                onSubmitEditing={props.onSubmit}
+                placeholder="Enter your password"
+                placeholderTextColor="#A4AEA7"
+                ref={passwordInput}
+                returnKeyType="go"
+                secureTextEntry={!passwordVisible}
+                style={loginStyles.inputField}
+                textContentType="password"
+                value={props.password}
+              />
+              <Pressable
+                accessibilityLabel={passwordVisible ? 'Hide password' : 'Show password'}
+                accessibilityRole="button"
+                hitSlop={8}
+                onPress={() => setPasswordVisible(!passwordVisible)}
+                style={loginStyles.eyeBtn}
+              >
+                <EyeIcon visible={passwordVisible} />
+              </Pressable>
+            </View>
+
+            {/* Error */}
+            {props.error ? (
+              <View style={loginStyles.errorBox}>
+                <Text style={loginStyles.errorText}>⚠  {props.error}</Text>
+              </View>
+            ) : null}
+
+            {/* Submit */}
+            <Pressable
+              disabled={props.loading || !props.email.trim() || !props.password}
+              onPress={props.onSubmit}
+              style={({ pressed }) => [
+                loginStyles.submitBtn,
+                (props.loading || !props.email.trim() || !props.password) && loginStyles.submitDisabled,
+                pressed && loginStyles.submitPressed,
+              ]}
+            >
+              {props.loading ? (
+                <ActivityIndicator color={colors.white} />
+              ) : (
+                <Text style={loginStyles.submitText}>Sign in  →</Text>
+              )}
+            </Pressable>
+
+            <Text style={loginStyles.visitorPrompt}>Visiting an exhibition or store?</Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => props.onRegistrationVisibleChange(true)}
+              style={loginStyles.visitorButton}
+            >
+              <Text style={loginStyles.visitorIcon}>👤</Text>
+              <Text style={loginStyles.visitorButtonText}>Register as Customer (Visitor Pass)</Text>
+            </Pressable>
+
+            <View style={loginStyles.secureRow}>
+              <Text style={loginStyles.lockIcon}>🛡️</Text>
+              <Text style={loginStyles.secureNote}>Secure access for venue teams and stall owners</Text>
+            </View>
+          </View>
+
+          {/* Footer */}
+          <Text style={loginStyles.footer}>EXHIBITVISION · CUSTOMER COUNTING & ANALYTICS</Text>
+        </ScrollView>
+      </KeyboardAvoidingView>
+
+      <Modal
+        animationType="fade"
+        onRequestClose={() => props.onRegistrationVisibleChange(false)}
+        transparent
+        visible={props.registrationVisible && !cameraVisible}
+      >
+        <View style={loginStyles.modalBackdrop}>
+          <View style={loginStyles.registrationModal}>
+            <View style={loginStyles.modalHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={loginStyles.modalTitle}>Customer Registration &amp; Biometric Pass</Text>
+                <Text style={loginStyles.modalSubtitle}>Deep face verification &amp; duplicate detection</Text>
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Close customer registration"
+                hitSlop={10}
+                onPress={() => props.onRegistrationVisibleChange(false)}
+                style={loginStyles.modalClose}
+              >
+                <Text style={loginStyles.modalCloseText}>×</Text>
+              </Pressable>
+            </View>
+
+            <ScrollView keyboardShouldPersistTaps="handled" style={loginStyles.modalForm}>
+              <Text style={loginStyles.modalLabel}>Full Name</Text>
+              <TextInput
+                autoCapitalize="words"
+                onChangeText={props.onFullNameChange}
+                placeholder="e.g. John Doe"
+                placeholderTextColor="#7E8B9D"
+                style={loginStyles.modalInput}
+                value={props.fullName}
+              />
+
+              <Text style={loginStyles.modalLabel}>Email Address</Text>
+              <TextInput
+                autoCapitalize="none"
+                autoComplete="email"
+                keyboardType="email-address"
+                onChangeText={props.onEmailChange}
+                placeholder="e.g. john@example.com"
+                placeholderTextColor="#7E8B9D"
+                style={loginStyles.modalInput}
+                textContentType="emailAddress"
+                value={props.email}
+              />
+
+              <Text style={loginStyles.modalLabel}>Password</Text>
+              <View style={loginStyles.modalPasswordWrap}>
+                <TextInput
+                  autoComplete="new-password"
+                  onChangeText={props.onPasswordChange}
+                  placeholder="At least 6 characters"
+                  placeholderTextColor="#7E8B9D"
+                  secureTextEntry={!registrationPasswordVisible}
+                  style={[loginStyles.modalInput, loginStyles.modalPasswordInput]}
+                  textContentType="newPassword"
+                  value={props.password}
+                />
+                <Pressable
+                  accessibilityLabel={registrationPasswordVisible ? 'Hide password' : 'Show password'}
+                  accessibilityRole="button"
+                  hitSlop={8}
+                  onPress={() => setRegistrationPasswordVisible((visible) => !visible)}
+                  style={loginStyles.modalPasswordToggle}
+                >
+                  <EyeIcon visible={registrationPasswordVisible} />
+                </Pressable>
+              </View>
+
+              <Text style={loginStyles.modalLabel}>Profile Photo (Front Face for Biometric Matching)</Text>
+              <View style={loginStyles.photoRow}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={props.profilePhotoUri ? 'Retake selfie' : 'Take selfie'}
+                  accessibilityHint="Opens the front camera."
+                  onPress={() => void openCamera()}
+                  style={loginStyles.photoFrame}
+                >
+                  {props.profilePhotoUri ? (
+                    <Image
+                      resizeMode="contain"
+                      source={{ uri: props.profilePhotoUri }}
+                      style={loginStyles.modalPhotoPreview}
+                    />
+                  ) : (
+                    <Text style={loginStyles.cameraIcon}>📷</Text>
+                  )}
+                </Pressable>
+              </View>
+              <Text style={loginStyles.biometricHint}>
+                ArcFace, AdaFace, FaceNet &amp; MagFace verify your face and check for duplicate accounts.
+              </Text>
+            </ScrollView>
+
+            {props.error ? <Text style={loginStyles.modalError}>{props.error}</Text> : null}
+
+            <View style={loginStyles.modalActions}>
+              <Pressable
+                onPress={() => props.onRegistrationVisibleChange(false)}
+                style={loginStyles.cancelButton}
+              >
+                <Text style={loginStyles.cancelButtonText}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                disabled={
+                  props.loading ||
+                  !props.fullName.trim() ||
+                  !props.email.trim() ||
+                  props.password.length < 6 ||
+                  !props.profilePhotoUri
+                }
+                onPress={props.onRegister}
+                style={[
+                  loginStyles.verifyButton,
+                  (props.loading ||
+                    !props.fullName.trim() ||
+                    !props.email.trim() ||
+                    props.password.length < 6 ||
+                    !props.profilePhotoUri) && loginStyles.verifyButtonDisabled,
+                ]}
+              >
+                {props.loading ? (
+                  <ActivityIndicator color="#FFFFFF" />
+                ) : (
+                  <Text style={loginStyles.verifyButtonText}>🛡️ Verify Face &amp; Register Pass</Text>
+                )}
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+      <Modal
+        animationType="slide"
+        onRequestClose={closeCamera}
+        statusBarTranslucent
+        visible={cameraVisible}
+      >
+        <View style={loginStyles.cameraScreen}>
+          {cameraVisible ? (
+            <CameraView
+              ref={cameraRef}
+              style={loginStyles.cameraPreview}
+              facing="front"
+              mirror
+              onCameraReady={() => setCameraReady(true)}
+              onMountError={({ message }) => {
+                setCameraReady(false);
+                setCameraError(message);
+              }}
+            />
+          ) : null}
+          <SafeAreaView style={loginStyles.cameraOverlay}>
+            <View style={loginStyles.cameraHeader}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Cancel selfie capture"
+                onPress={closeCamera}
+                style={loginStyles.cameraCancel}
+              >
+                <Text style={loginStyles.cameraCancelText}>Cancel</Text>
+              </Pressable>
+              <Text style={loginStyles.cameraTitle}>Take your selfie</Text>
+              <View style={loginStyles.cameraHeaderSpacer} />
+            </View>
+            <View style={loginStyles.cameraGuideArea}>
+              <View pointerEvents="none" style={loginStyles.cameraFaceGuide} />
+              <Text style={loginStyles.cameraInstruction}>Center your full face inside the frame</Text>
+            </View>
+            <View style={loginStyles.cameraControls}>
+              {cameraError ? <Text style={loginStyles.cameraError}>{cameraError}</Text> : null}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Capture selfie"
+                disabled={!cameraReady || capturingSelfie}
+                onPress={() => void captureSelfie()}
+                style={[loginStyles.cameraShutter, (!cameraReady || capturingSelfie) && loginStyles.cameraShutterDisabled]}
+              >
+                {capturingSelfie ? (
+                  <ActivityIndicator color={colors.green} />
+                ) : (
+                  <View style={loginStyles.cameraShutterInner} />
+                )}
+              </Pressable>
+            </View>
+          </SafeAreaView>
+        </View>
+      </Modal>
+    </View>
+  );
+}
+
+const loginStyles = StyleSheet.create({
+  root: { flex: 1, backgroundColor: colors.green },
+  flex: { flex: 1 },
+  scroll: { flexGrow: 1 },
+
+  /* ── Hero ── */
+  hero: { backgroundColor: colors.green, paddingHorizontal: 28, paddingTop: 18, paddingBottom: 32, overflow: 'hidden' },
+  heroBrand: { flexDirection: 'row', alignItems: 'center', gap: 9, marginTop:40},
+  heroMark: { width: 36, height: 36, borderRadius: 12, backgroundColor: 'rgba(255,255,255,0.22)', alignItems: 'center', justifyContent: 'center' },
+  heroGlyph: { color: colors.white, fontSize: 21, fontWeight: '800', fontStyle: 'italic' },
+  heroAppName: { color: colors.white, fontSize: 13, fontWeight: '800', letterSpacing: 1.15 },
+  heroAppAccent: { fontWeight: '500', opacity: 0.8 },
+  heroTagline: { color: '#A8DFC4', fontSize: 10, fontWeight: '800', letterSpacing: 1.6, marginTop: 30 },
+  heroHeadline: { color: colors.white, fontSize: 40, lineHeight: 44, letterSpacing: -1.8, fontWeight: '700', marginTop: 10 },
+  heroSub: { color: '#C3E8D3', fontSize: 14, lineHeight: 21, marginTop: 12, maxWidth: 290 },
+  decoRow: { flexDirection: 'row', gap: 18, marginTop: 22, justifyContent: 'center' },
+  decoDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: colors.white },
+
+  /* ── Form card ── */
+  formCard: {
+    flex: 1,
+    backgroundColor: colors.canvas,
+    borderTopLeftRadius: 28,
+    borderTopRightRadius: 28,
+    paddingHorizontal: 26,
+    paddingTop: 28,
+    paddingBottom: 16,
+    marginTop: -4,
+  },
+  sectionLabel: { color: '#65736A', fontSize: 10, fontWeight: '800', letterSpacing: 1.1, marginBottom: 10 },
+  roleRow: { flexDirection: 'row', gap: 10, marginBottom: 22 },
+  roleChip: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 14,
+    paddingHorizontal: 12,
+    borderRadius: 14,
+    backgroundColor: colors.white,
+    borderWidth: 1.5,
+    borderColor: colors.line,
+  },
+  roleSuperadmin: { backgroundColor: '#F1ECF9', borderColor: '#CBB8EA' },
+  roleOwner: { backgroundColor: colors.mint, borderColor: '#AFD9C5' },
+  roleEmoji: { fontSize: 20 },
+  roleTitle: { color: colors.ink, fontSize: 12, fontWeight: '700' },
+  roleTitleActiveSA: { color: '#7246A5' },
+  roleTitleActiveOwner: { color: colors.greenDark },
+  roleHint: { color: colors.muted, fontSize: 10, marginTop: 2 },
+  visitorPrompt: { color: '#6F7D75', fontSize: 12, textAlign: 'center', marginTop: 18, marginBottom: 8 },
+  visitorButton: { minHeight: 52, borderRadius: 12, borderWidth: 1, borderColor: '#8ABDE2', backgroundColor: '#DCEBFA', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingHorizontal: 12 },
+  visitorIcon: { fontSize: 14 },
+  visitorButtonText: { color: '#165D9C', fontSize: 12, fontWeight: '700' },
+
+  /* ── Fields ── */
+  fieldLabel: { color: '#65736A', fontSize: 10, fontWeight: '800', letterSpacing: 1.1, marginBottom: 8 },
+  inputWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    height: 52,
+    borderRadius: 14,
+    backgroundColor: colors.white,
+    borderWidth: 1,
+    borderColor: colors.line,
+    paddingHorizontal: 14,
+    gap: 10,
+  },
+  inputIcon: { fontSize: 15, opacity: 0.45 },
+  inputField: { flex: 1, height: '100%', color: colors.ink, fontSize: 14 },
+  eyeBtn: { width: 36, height: 40, alignItems: 'center', justifyContent: 'center' },
+
+  /* ── Error ── */
+  errorBox: { backgroundColor: '#FFF2EF', borderRadius: 10, paddingVertical: 10, paddingHorizontal: 14, marginTop: 12 },
+  errorText: { color: '#9F423A', fontSize: 12 },
+
+  /* ── Submit ── */
+  submitBtn: {
+    backgroundColor: colors.green,
+    height: 54,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 22,
+    shadowColor: colors.green,
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.28,
+    shadowRadius: 12,
+    elevation: 6,
+  },
+  submitDisabled: { opacity: 0.5 },
+  submitPressed: { opacity: 1 },
+  submitText: { color: colors.white, fontSize: 15, fontWeight: '700', letterSpacing: 0.3 },
+
+  /* ── Secure note ── */
+  secureRow: { flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 6, marginTop: 18 },
+  lockIcon: { fontSize: 13 },
+  secureNote: { color: '#8C9890', fontSize: 11 },
+
+  /* ── Footer ── */
+  footer: { color: '#A0AAA3', fontSize: 9, letterSpacing: 1, textAlign: 'center', paddingVertical: 14, backgroundColor: colors.canvas },
+  modalBackdrop: { flex: 1, backgroundColor: 'rgba(21, 34, 30, 0.46)', justifyContent: 'center', padding: 14 },
+  registrationModal: { width: '100%', maxHeight: '92%', borderRadius: 18, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#DDE5DF', overflow: 'hidden', shadowColor: '#15221E', shadowOpacity: 0.16, shadowRadius: 18, elevation: 12 },
+  modalHeader: { flexDirection: 'row', alignItems: 'flex-start', paddingHorizontal: 18, paddingTop: 18, paddingBottom: 12, borderBottomWidth: 1, borderBottomColor: '#E6EBE7', backgroundColor: '#F7FAF8' },
+  modalTitle: { color: '#15221E', fontSize: 16, fontWeight: '800' },
+  modalSubtitle: { color: '#718078', fontSize: 11, marginTop: 5 },
+  modalClose: { width: 32, height: 32, borderRadius: 16, backgroundColor: '#E8F4EE', alignItems: 'center', justifyContent: 'center' },
+  modalCloseText: { color: '#52635A', fontSize: 22, lineHeight: 24 },
+  modalForm: { paddingHorizontal: 18, paddingTop: 12 },
+  modalLabel: { color: '#52635A', fontSize: 11, fontWeight: '700', marginBottom: 7, marginTop: 10 },
+  modalInput: { height: 48, borderRadius: 10, borderWidth: 1, borderColor: '#DDE5DF', backgroundColor: '#FFFFFF', color: '#15221E', paddingHorizontal: 12, fontSize: 13 },
+  modalPasswordWrap: { position: 'relative', justifyContent: 'center' },
+  modalPasswordInput: { paddingRight: 48 },
+  modalPasswordToggle: { position: 'absolute', right: 4, width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
+  photoRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  photoFrame: { width: 96, height: 120, borderRadius: 10, borderWidth: 1, borderColor: '#DDE5DF', backgroundColor: '#F5F7F4', alignItems: 'center', justifyContent: 'center', overflow: 'hidden' },
+  modalPhotoPreview: { width: 96, height: 120 },
+  cameraIcon: { fontSize: 28, textAlign: 'center' },
+  cameraScreen: { flex: 1, backgroundColor: '#07110E' },
+  cameraPreview: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 },
+  cameraOverlay: { flex: 1, justifyContent: 'space-between', paddingHorizontal: 20, paddingTop: 12, paddingBottom: 20 },
+  cameraHeader: { minHeight: 48, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  cameraCancel: { minWidth: 68, paddingVertical: 9, paddingHorizontal: 12, borderRadius: 18, backgroundColor: 'rgba(0,0,0,0.42)' },
+  cameraCancelText: { color: '#FFFFFF', fontSize: 13, fontWeight: '600', textAlign: 'center' },
+  cameraTitle: { color: '#FFFFFF', fontSize: 16, fontWeight: '700' },
+  cameraHeaderSpacer: { width: 68 },
+  cameraGuideArea: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  cameraFaceGuide: { width: 250, height: 330, maxWidth: '80%', borderWidth: 2, borderStyle: 'dashed', borderColor: '#FFFFFF', borderRadius: 125 },
+  cameraInstruction: { color: '#FFFFFF', fontSize: 13, fontWeight: '600', marginTop: 20, textAlign: 'center', textShadowColor: 'rgba(0,0,0,0.7)', textShadowRadius: 5 },
+  cameraControls: { minHeight: 110, alignItems: 'center', justifyContent: 'center' },
+  cameraError: { color: '#FFFFFF', fontSize: 12, textAlign: 'center', marginBottom: 12 },
+  cameraShutter: { width: 78, height: 78, borderWidth: 5, borderColor: '#FFFFFF', borderRadius: 39, alignItems: 'center', justifyContent: 'center' },
+  cameraShutterDisabled: { opacity: 0.55 },
+  cameraShutterInner: { width: 60, height: 60, borderRadius: 30, backgroundColor: '#FFFFFF' },
+  biometricHint: { color: '#718078', fontSize: 10, lineHeight: 15, marginTop: 9, marginBottom: 4 },
+  modalError: { color: '#9F423A', backgroundColor: '#FFF2EF', marginHorizontal: 18, marginTop: 8, borderRadius: 8, padding: 8, fontSize: 11 },
+  modalActions: { flexDirection: 'row', gap: 10, paddingHorizontal: 18, paddingVertical: 14 },
+  cancelButton: { flex: 0.7, height: 46, borderRadius: 10, backgroundColor: '#EEF2EF', alignItems: 'center', justifyContent: 'center' },
+  cancelButtonText: { color: '#52635A', fontSize: 12, fontWeight: '700' },
+  verifyButton: { flex: 1.3, height: 46, borderRadius: 10, backgroundColor: '#176B52', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 8 },
+  verifyButtonDisabled: { opacity: 0.45 },
+  verifyButtonText: { color: '#FFFFFF', fontSize: 12, fontWeight: '800', textAlign: 'center' },
+});
+
+function EyeIcon({ visible }: { visible: boolean }) {
+  return (
+    <View style={styles.eyeIcon}>
+      <View style={styles.eyeShape}>
+        <View style={styles.eyePupil} />
+      </View>
+      {!visible ? <View style={styles.eyeSlash} /> : null}
+    </View>
+  );
+}
+
+function ProfileScreen({
+  session,
+  onLogout,
+  onProfileUpdated,
+}: {
+  session: Session;
+  onLogout: () => void;
+  onProfileUpdated: (updates: Partial<Pick<Session, 'full_name' | 'email' | 'profile_photo'>>) => Promise<void>;
+}) {
+  const [profile, setProfile] = useState<Record<string, unknown> | null>(null);
+  const [refreshing, setRefreshing] = useState(true);
+  const [error, setError] = useState('');
+  const [updateError, setUpdateError] = useState('');
+  const [editing, setEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [editFullName, setEditFullName] = useState('');
+  const [editEmail, setEditEmail] = useState('');
+  const [photoPreviewUri, setPhotoPreviewUri] = useState<string | null>(null);
+  const [cameraVisible, setCameraVisible] = useState(false);
+  const [cameraReady, setCameraReady] = useState(false);
+  const [capturingPhoto, setCapturingPhoto] = useState(false);
+  const [cameraError, setCameraError] = useState('');
+  const cameraRef = useRef<CameraView>(null);
+  const [cameraPermission, requestCameraPermission] = useCameraPermissions();
+  const loadProfile = useCallback(async () => {
+    setRefreshing(true);
+    setError('');
+    try {
+      const response = await request<unknown>('/api/v1/auth/me', session.access_token);
+      setProfile(readProfileRecord(response));
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : 'Unable to load your profile.');
+    } finally {
+      setRefreshing(false);
+    }
+  }, [session.access_token]);
+
+  useEffect(() => {
+    void loadProfile();
+  }, [loadProfile]);
+
+  const name = getFirstString(profile ?? {}, ['full_name', 'name']) ?? session.full_name;
+  const email = getFirstString(profile ?? {}, ['email']) ?? session.email;
+  const role = getFirstString(profile ?? {}, ['role']) ?? session.role;
+  const photo = photoPreviewUri
+    ?? getFirstString(profile ?? {}, ['profile_photo', 'profile_photo_url', 'photo_url', 'image_url'])
+    ?? session.profile_photo
+    ?? null;
+  const photoSourceUri = photo
+    ? /^(https?:|file:|content:|data:)/i.test(photo) ? photo : apiAssetUrl(photo)
+    : null;
+  const userId = getFirstNumber(profile ?? {}, ['id', 'user_id']) ?? session.user_id ?? null;
+  const canEditProfile = session.role === 'customer' || session.role === 'superadmin';
+
+  const startEditing = () => {
+    setEditFullName(name);
+    setEditEmail(email);
+    setUpdateError('');
+    setEditing(true);
+  };
+
+  const saveProfile = async () => {
+    const fullName = editFullName.trim();
+    const nextEmail = editEmail.trim();
+    if (!fullName || !nextEmail) {
+      setUpdateError('Enter your full name and email address.');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextEmail)) {
+      setUpdateError('Enter a valid email address.');
+      return;
+    }
+    if (!canEditProfile) {
+      setUpdateError('Your account profile cannot be edited from this screen.');
+      return;
+    }
+    if (session.role !== 'customer' && userId === null) {
+      setUpdateError('Your account ID is missing, so the profile cannot be updated.');
+      return;
+    }
+
+    setSaving(true);
+    setUpdateError('');
+    try {
+      const endpoint = session.role === 'customer'
+        ? '/api/v1/customers/me'
+        : `/api/v1/users/${userId}`;
+      await request<unknown>(endpoint, session.access_token, {
+        method: session.role === 'customer' ? 'PATCH' : 'PUT',
+        body: JSON.stringify({ full_name: fullName, email: nextEmail }),
+      });
+      setProfile((current) => ({ ...(current ?? {}), full_name: fullName, email: nextEmail }));
+      setEditing(false);
+      try {
+        await onProfileUpdated({ full_name: fullName, email: nextEmail });
+      } catch (sessionError) {
+        setUpdateError(
+          sessionError instanceof Error
+            ? `Profile updated, but this device could not save the updated session: ${sessionError.message}`
+            : 'Profile updated, but this device could not save the updated session.',
+        );
+      }
+    } catch (saveError) {
+      setUpdateError(saveError instanceof Error ? saveError.message : 'Unable to update your profile.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openPhotoCamera = async () => {
+    try {
+      const permission = cameraPermission?.granted
+        ? cameraPermission
+        : await requestCameraPermission();
+      if (!permission.granted) {
+        setUpdateError('Camera permission is required to update your profile photo.');
+        return;
+      }
+      setUpdateError('');
+      setCameraError('');
+      setCameraReady(false);
+      setCameraVisible(true);
+    } catch (permissionError) {
+      setUpdateError(permissionError instanceof Error ? permissionError.message : 'Could not open the camera.');
+    }
+  };
+
+  const closePhotoCamera = () => {
+    setCameraVisible(false);
+    setCameraReady(false);
+  };
+
+  const captureAndUploadProfilePhoto = async () => {
+    if (!cameraRef.current || !cameraReady || capturingPhoto) return;
+    setCapturingPhoto(true);
+    setCameraError('');
+    try {
+      const picture = await cameraRef.current.takePictureAsync({ quality: 1 });
+      if (!picture.uri) throw new Error('The camera did not return an image.');
+      const response = await uploadCustomerProfilePhoto(picture.uri, session.access_token);
+      const responseProfile = isRecord(response) ? readProfileRecord(response) : null;
+      let updatedProfile = responseProfile;
+      let updatedPhoto = responseProfile
+        ? getFirstString(responseProfile, ['profile_photo', 'profile_photo_url', 'photo_url', 'image_url'])
+        : null;
+
+      closePhotoCamera();
+      setPhotoPreviewUri(picture.uri);
+      setUpdateError('');
+      if (!updatedPhoto) {
+        try {
+          updatedProfile = readProfileRecord(await request<unknown>('/api/v1/customers/me', session.access_token));
+          updatedPhoto = getFirstString(updatedProfile, ['profile_photo', 'profile_photo_url', 'photo_url', 'image_url']);
+        } catch (refreshError) {
+          setUpdateError(
+            refreshError instanceof Error
+              ? `Photo uploaded, but the updated profile could not be loaded: ${refreshError.message}`
+              : 'Photo uploaded, but the updated profile could not be loaded.',
+          );
+        }
+      }
+
+      if (updatedProfile) {
+        setProfile((current) => ({ ...(current ?? {}), ...updatedProfile }));
+      }
+      if (updatedPhoto) {
+        setPhotoPreviewUri(null);
+        try {
+          await onProfileUpdated({ profile_photo: updatedPhoto });
+        } catch (sessionError) {
+          setUpdateError(
+            sessionError instanceof Error
+              ? `Photo updated, but this device could not save the updated session: ${sessionError.message}`
+              : 'Photo updated, but this device could not save the updated session.',
+          );
+        }
+      }
+    } catch (captureError) {
+      setCameraError(captureError instanceof Error ? captureError.message : 'Could not update the profile photo.');
+    } finally {
+      setCapturingPhoto(false);
+    }
+  };
+
+  return (
+    <>
+      <ScrollView
+        contentContainerStyle={styles.profilePage}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void loadProfile()} tintColor={colors.green} />}
+      >
+      <View style={styles.profileHeader}>
+        <Text style={styles.dateText}>ACCOUNT</Text>
+        <Text style={styles.title}>Your profile</Text>
+        <Text style={styles.subtitle}>Your current ExhibitVision account details.</Text>
+      </View>
+      {error ? (
+        <View style={styles.errorBanner}>
+          <Text style={styles.errorTitle}>Could not refresh profile</Text>
+          <Text style={styles.errorText}>{error}</Text>
+        </View>
+      ) : null}
+      <View style={styles.profileCard}>
+        {photoSourceUri ? (
+          <Image
+            accessibilityLabel={`${name} profile photo`}
+            resizeMode="cover"
+            source={{ uri: photoSourceUri }}
+            style={styles.profilePhoto}
+          />
+        ) : (
+          <View style={[styles.profilePhoto, styles.profilePhotoFallback]}>
+            <Text style={styles.profilePhotoInitial}>{name.slice(0, 1).toUpperCase()}</Text>
+          </View>
+        )}
+        {session.role === 'customer' ? (
+          <Pressable
+            accessibilityRole="button"
+            disabled={capturingPhoto}
+            onPress={() => void openPhotoCamera()}
+            style={[styles.profilePhotoUpdateButton, capturingPhoto && styles.customerActionDisabled]}
+          >
+            <Text style={styles.profilePhotoUpdateText}>
+              {capturingPhoto ? 'Updating photo…' : photo ? 'Update profile photo' : 'Add profile photo'}
+            </Text>
+          </Pressable>
+        ) : null}
+        <Text style={styles.profileName}>{name}</Text>
+        <Text style={styles.profileRole}>{role.replace(/_/g, ' ').toUpperCase()}</Text>
+        {editing ? (
+          <View style={styles.profileDetails}>
+            <View style={styles.profileField}>
+              <Text style={styles.profileFieldLabel}>FULL NAME</Text>
+              <TextInput
+                autoCapitalize="words"
+                editable={!saving}
+                onChangeText={setEditFullName}
+                style={styles.profileInput}
+                value={editFullName}
+              />
+            </View>
+            <View style={styles.profileField}>
+              <Text style={styles.profileFieldLabel}>EMAIL ADDRESS</Text>
+              <TextInput
+                autoCapitalize="none"
+                editable={!saving}
+                keyboardType="email-address"
+                onChangeText={setEditEmail}
+                style={styles.profileInput}
+                value={editEmail}
+              />
+            </View>
+            <View style={styles.profileField}>
+              <Text style={styles.profileFieldLabel}>ACCOUNT TYPE</Text>
+              <Text style={styles.profileFieldValue}>{role}</Text>
+            </View>
+            <View style={styles.profileEditActions}>
+              <Pressable
+                accessibilityRole="button"
+                disabled={saving}
+                onPress={() => setEditing(false)}
+                style={[styles.profileCancelButton, saving && styles.customerActionDisabled]}
+              >
+                <Text style={styles.profileCancelText}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                disabled={saving}
+                onPress={() => void saveProfile()}
+                style={[styles.profileSaveButton, saving && styles.customerActionDisabled]}
+              >
+                {saving
+                  ? <ActivityIndicator size="small" color={colors.white} />
+                  : <Text style={styles.profileSaveText}>Save changes</Text>}
+              </Pressable>
+            </View>
+          </View>
+        ) : (
+          <>
+            <View style={styles.profileDetails}>
+              <View style={styles.profileField}>
+                <Text style={styles.profileFieldLabel}>FULL NAME</Text>
+                <Text style={styles.profileFieldValue}>{name}</Text>
+              </View>
+              <View style={styles.profileField}>
+                <Text style={styles.profileFieldLabel}>EMAIL ADDRESS</Text>
+                <Text style={styles.profileFieldValue}>{email}</Text>
+              </View>
+              <View style={styles.profileField}>
+                <Text style={styles.profileFieldLabel}>ACCOUNT TYPE</Text>
+                <Text style={styles.profileFieldValue}>{role}</Text>
+              </View>
+            </View>
+            {canEditProfile ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={startEditing}
+                style={styles.profileEditButton}
+              >
+                <Text style={styles.profileEditText}>Edit profile</Text>
+              </Pressable>
+            ) : (
+              <Text style={styles.profileEditHint}>Contact your venue administrator to update your account.</Text>
+            )}
+          </>
+        )}
+      </View>
+      {updateError ? (
+        <View style={styles.errorBanner}>
+          <Text style={styles.errorTitle}>Could not update profile</Text>
+          <Text style={styles.errorText}>{updateError}</Text>
+        </View>
+      ) : null}
+      <Pressable
+        accessibilityRole="button"
+        onPress={onLogout}
+        style={styles.profileLogoutButton}
+      >
+        <Text style={styles.profileLogoutText}>Log out</Text>
+      </Pressable>
+      </ScrollView>
+      <Modal
+        animationType="slide"
+        onRequestClose={closePhotoCamera}
+        statusBarTranslucent
+        visible={cameraVisible}
+      >
+        <View style={loginStyles.cameraScreen}>
+          {cameraVisible ? (
+            <CameraView
+              ref={cameraRef}
+              style={loginStyles.cameraPreview}
+              facing="front"
+              mirror
+              onCameraReady={() => setCameraReady(true)}
+              onMountError={({ message }) => {
+                setCameraReady(false);
+                setCameraError(message);
+              }}
+            />
+          ) : null}
+          <SafeAreaView style={loginStyles.cameraOverlay}>
+            <View style={loginStyles.cameraHeader}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Cancel profile photo capture"
+                onPress={closePhotoCamera}
+                style={loginStyles.cameraCancel}
+              >
+                <Text style={loginStyles.cameraCancelText}>Cancel</Text>
+              </Pressable>
+              <Text style={loginStyles.cameraTitle}>Update profile photo</Text>
+              <View style={loginStyles.cameraHeaderSpacer} />
+            </View>
+            <View style={loginStyles.cameraGuideArea}>
+              <View pointerEvents="none" style={loginStyles.cameraFaceGuide} />
+              <Text style={loginStyles.cameraInstruction}>Center your full face inside the frame</Text>
+            </View>
+            <View style={loginStyles.cameraControls}>
+              {cameraError ? <Text style={loginStyles.cameraError}>{cameraError}</Text> : null}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Capture profile photo"
+                disabled={!cameraReady || capturingPhoto}
+                onPress={() => void captureAndUploadProfilePhoto()}
+                style={[loginStyles.cameraShutter, (!cameraReady || capturingPhoto) && loginStyles.cameraShutterDisabled]}
+              >
+                {capturingPhoto ? (
+                  <ActivityIndicator color={colors.green} />
+                ) : (
+                  <View style={loginStyles.cameraShutterInner} />
+                )}
+              </Pressable>
+            </View>
+          </SafeAreaView>
+        </View>
+      </Modal>
+    </>
+  );
+}
+
+function VenueDashboard({ analytics }: { analytics: VenueAnalytics }) {
+  return (
+    <>
+      <View style={styles.metricGrid}>
+        <MetricCard label="IN VENUE NOW" value={analytics.current_venue_occupancy} note="visitors" accent />
+        <MetricCard label="VISITS TODAY" value={analytics.total_venue_entries_today} note={`${analytics.total_venue_exits_today} exits`} />
+        <MetricCard label="ACTIVE STALLS" value={analytics.total_shops} note="across venue" />
+        <MetricCard label="CAMERAS ONLINE" value={`${analytics.online_cameras}/${analytics.total_cameras}`} note={`${analytics.offline_cameras} offline`} />
+      </View>
+      <TrafficChart traffic={analytics.hourly_venue_traffic} title="Venue traffic" subtitle="Entries and exits by hour" />
+      <View style={styles.sectionHeading}>
+        <Text style={styles.sectionTitle}>Busiest stalls</Text>
+        <Text style={styles.sectionMeta}>TODAY</Text>
+      </View>
+      <View style={styles.listCard}>
+        {analytics.busiest_shops.length ? analytics.busiest_shops.slice(0, 5).map((shop, index) => (
+          <View key={shop.shop_id} style={[styles.shopRow, index > 0 && styles.rowBorder]}>
+            <View style={styles.rankBadge}><Text style={styles.rankText}>{String(index + 1).padStart(2, '0')}</Text></View>
+            <View style={styles.shopInfo}>
+              <Text numberOfLines={1} style={styles.shopName}>{shop.name}</Text>
+              <Text style={styles.shopCode}>{shop.stall_code} · {shop.total_entries} visits</Text>
+            </View>
+            <View style={styles.occupancyPill}><Text style={styles.occupancyText}>{Math.round(shop.capacity_percentage)}%</Text></View>
+          </View>
+        )) : <Text style={styles.emptyInline}>No stall activity recorded yet.</Text>}
+      </View>
+    </>
+  );
+}
+
+function ShopDashboard({
+  analytics,
+  action,
+  onManualEvent,
+  onReset,
+}: {
+  analytics: ShopAnalytics;
+  action: 'ENTRY' | 'EXIT' | 'RESET' | null;
+  onManualEvent: (eventType: 'ENTRY' | 'EXIT') => void;
+  onReset: () => void;
+}) {
+  const occupancyPercent = analytics.max_capacity > 0
+    ? Math.min(100, Math.max(0, analytics.capacity_percentage))
+    : 0;
+  return (
+    <>
+      <View style={styles.shopHero}>
+        <View style={styles.shopHeroTop}>
+          <View>
+            <Text style={styles.heroEyebrow}>{analytics.stall_code} · {analytics.floor_zone}</Text>
+            <Text style={styles.heroShopName}>{analytics.name}</Text>
+          </View>
+          <View style={styles.heroIcon}><Text style={styles.heroIconText}>⌂</Text></View>
+        </View>
+        <View style={styles.heroNumberRow}>
+          <Text style={styles.heroNumber}>{analytics.current_occupancy}</Text>
+          <Text style={styles.heroCapacity}> / {analytics.max_capacity} capacity</Text>
+          <Text style={styles.heroPercent}>{Math.round(occupancyPercent)}%</Text>
+        </View>
+        <View style={styles.progressTrack}><View style={[styles.progressFill, { width: `${occupancyPercent}%` }]} /></View>
+        <Text style={styles.heroCaption}>CURRENT OCCUPANCY</Text>
+      </View>
+
+      <View style={styles.metricGrid}>
+        <MetricCard label="ENTRIES TODAY" value={analytics.total_entries_today} note="tracked visits" />
+        <MetricCard label="EXITS TODAY" value={analytics.total_exits_today} note="tracked exits" />
+      </View>
+
+      <TrafficChart traffic={analytics.hourly_traffic} title="Traffic today" subtitle="Visitors by hour" />
+
+      <View style={styles.sectionHeading}>
+        <Text style={styles.sectionTitle}>Camera status</Text>
+        <Text style={styles.sectionMeta}>{analytics.cameras.length} DEVICES</Text>
+      </View>
+      <View style={styles.listCard}>
+        {analytics.cameras.length ? analytics.cameras.map((camera, index) => (
+          <View key={camera.id} style={[styles.cameraRow, index > 0 && styles.rowBorder]}>
+            <View style={styles.cameraIcon}><Text style={styles.cameraIconText}>◉</Text></View>
+            <View style={styles.shopInfo}>
+              <Text style={styles.shopName}>{camera.name}</Text>
+              <Text style={styles.shopCode}>{camera.camera_type} CAMERA</Text>
+            </View>
+            <View style={styles.statusGroup}>
+              <View style={[styles.statusDot, camera.status !== 'ONLINE' && styles.statusDotOffline]} />
+              <Text style={[styles.statusText, camera.status !== 'ONLINE' && styles.statusOffline]}>{camera.status}</Text>
+            </View>
+          </View>
+        )) : <Text style={styles.emptyInline}>No cameras registered for this stall.</Text>}
+      </View>
+
+      <View style={styles.sectionHeading}>
+        <Text style={styles.sectionTitle}>Quick count</Text>
+        <Text style={styles.sectionMeta}>MANUAL BACKUP</Text>
+      </View>
+      <View style={styles.quickCountCard}>
+        <Text style={styles.quickCountHint}>Record a visit if a camera misses someone.</Text>
+        <View style={styles.actionRow}>
+          <Pressable disabled={action !== null} onPress={() => onManualEvent('ENTRY')} style={[styles.countButton, styles.entryButton, action !== null && styles.actionDisabled]}>
+            <Text style={styles.countButtonSign}>＋</Text>
+            <Text style={styles.countButtonLabel}>{action === 'ENTRY' ? 'ADDING…' : 'ENTRY'}</Text>
+          </Pressable>
+          <Pressable disabled={action !== null} onPress={() => onManualEvent('EXIT')} style={[styles.countButton, styles.exitButton, action !== null && styles.actionDisabled]}>
+            <Text style={styles.countButtonSign}>－</Text>
+            <Text style={[styles.countButtonLabel, styles.exitButtonText]}>{action === 'EXIT' ? 'ADDING…' : 'EXIT'}</Text>
+          </Pressable>
+        </View>
+        <Pressable disabled={action !== null} onPress={onReset} style={styles.resetButton}>
+          <Text style={styles.resetText}>{action === 'RESET' ? 'Resetting occupancy…' : 'Reset occupancy to zero'}</Text>
+        </Pressable>
+      </View>
+
+      {analytics.peak_hour ? <Text style={styles.peakNote}>Peak traffic is usually around {analytics.peak_hour}.</Text> : null}
+    </>
+  );
+}
+
+function MetricCard({ label, value, note, accent = false }: { label: string; value: number | string; note: string; accent?: boolean }) {
+  return (
+    <View style={[styles.metricCard, accent && styles.metricCardAccent]}>
+      <Text style={[styles.metricLabel, accent && styles.metricLabelAccent]}>{label}</Text>
+      <Text style={[styles.metricValue, accent && styles.metricValueAccent]}>{value}</Text>
+      <Text style={[styles.metricNote, accent && styles.metricNoteAccent]}>{note}</Text>
+    </View>
+  );
+}
+
+function TrafficChart({ traffic, title, subtitle }: { traffic: ShopAnalytics['hourly_traffic']; title: string; subtitle: string }) {
+  const points = traffic.slice(-8);
+  const maxValue = Math.max(1, ...points.flatMap((point) => [point.entries, point.exits]));
+  return (
+    <View style={styles.chartCard}>
+      <View style={styles.chartHeader}>
+        <View>
+          <Text style={styles.chartTitle}>{title}</Text>
+          <Text style={styles.chartSubtitle}>{subtitle}</Text>
+        </View>
+        <View style={styles.legend}>
+          <View style={styles.legendItem}><View style={styles.legendEntry} /><Text style={styles.legendText}>In</Text></View>
+          <View style={styles.legendItem}><View style={styles.legendExit} /><Text style={styles.legendText}>Out</Text></View>
+        </View>
+      </View>
+      {points.length ? (
+        <View style={styles.chartBars}>
+          {points.map((point, index) => {
+            const label = point.hour.length > 5 ? point.hour.slice(0, 5) : point.hour;
+            return (
+              <View key={`${point.hour}-${index}`} style={styles.chartColumn}>
+                <View style={styles.barPair}>
+                  <View style={[styles.bar, styles.barEntry, { height: Math.max(3, (point.entries / maxValue) * 92) }]} />
+                  <View style={[styles.bar, styles.barExit, { height: Math.max(3, (point.exits / maxValue) * 92) }]} />
+                </View>
+                <Text numberOfLines={1} style={styles.chartLabel}>{label}</Text>
+              </View>
+            );
+          })}
+        </View>
+      ) : (
+        <View style={styles.chartEmpty}><Text style={styles.muted}>Hourly traffic will appear as visitors arrive.</Text></View>
+      )}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  safeArea: { flex: 1, backgroundColor: colors.canvas },
+  tabContent: { flex: 1 },
+  bottomTabBar: { minHeight: 62, flexDirection: 'row', backgroundColor: colors.white, borderTopWidth: 1, borderTopColor: colors.line },
+  bottomTab: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingVertical: 7, gap: 2 },
+  bottomTabIcon: { color: colors.muted, fontSize: 21, lineHeight: 24 },
+  bottomTabLabel: { color: colors.muted, fontSize: 10, fontWeight: '600' },
+  bottomTabSelected: { color: colors.green, fontWeight: '800' },
+  activityHeader: { marginTop: 40, marginBottom: 20 },
+  page: { paddingHorizontal: 22, paddingBottom: 36 },
+  profilePage: { flexGrow: 1, paddingHorizontal: 22, paddingTop: 24, paddingBottom: 32, gap: 14 },
+  profileHeader: { marginBottom: 4 },
+  profileCard: { alignItems: 'center', backgroundColor: colors.white, borderRadius: 16, borderWidth: 1, borderColor: colors.line, padding: 18 },
+  profilePhoto: { width: 92, height: 92, borderRadius: 46, backgroundColor: colors.mint, borderWidth: 2, borderColor: '#D5E9DD' },
+  profilePhotoFallback: { alignItems: 'center', justifyContent: 'center' },
+  profilePhotoInitial: { color: colors.greenDark, fontSize: 32, fontWeight: '800' },
+  profilePhotoUpdateButton: { minHeight: 34, justifyContent: 'center', paddingHorizontal: 10, marginTop: 6 },
+  profilePhotoUpdateText: { color: colors.green, fontSize: 11, fontWeight: '700' },
+  profileName: { color: colors.ink, fontSize: 20, fontWeight: '800', marginTop: 12, textAlign: 'center' },
+  profileRole: { color: colors.green, backgroundColor: colors.mint, borderRadius: 12, fontSize: 9, fontWeight: '800', letterSpacing: 0.8, marginTop: 7, overflow: 'hidden', paddingHorizontal: 10, paddingVertical: 5 },
+  profileDetails: { alignSelf: 'stretch', gap: 12, marginTop: 20 },
+  profileField: { backgroundColor: colors.canvas, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 11 },
+  profileFieldLabel: { color: colors.muted, fontSize: 9, fontWeight: '800', letterSpacing: 0.7 },
+  profileFieldValue: { color: colors.ink, fontSize: 13, fontWeight: '600', marginTop: 5 },
+  profileInput: { color: colors.ink, fontSize: 14, minHeight: 34, paddingVertical: 4 },
+  profileEditButton: { alignSelf: 'stretch', minHeight: 42, alignItems: 'center', justifyContent: 'center', borderRadius: 10, backgroundColor: colors.mint, marginTop: 16 },
+  profileEditText: { color: colors.greenDark, fontSize: 12, fontWeight: '700' },
+  profileEditHint: { alignSelf: 'stretch', color: colors.muted, fontSize: 11, lineHeight: 16, marginTop: 14, textAlign: 'center' },
+  profileEditActions: { flexDirection: 'row', gap: 9, marginTop: 4 },
+  profileCancelButton: { flex: 1, minHeight: 42, alignItems: 'center', justifyContent: 'center', borderRadius: 10, backgroundColor: '#EEF1EF' },
+  profileCancelText: { color: colors.ink, fontSize: 12, fontWeight: '700' },
+  profileSaveButton: { flex: 1, minHeight: 42, alignItems: 'center', justifyContent: 'center', borderRadius: 10, backgroundColor: colors.green },
+  profileSaveText: { color: colors.white, fontSize: 12, fontWeight: '700' },
+  profileLogoutButton: { minHeight: 46, alignItems: 'center', justifyContent: 'center', backgroundColor: '#FFF2EF', borderWidth: 1, borderColor: '#F1D4CE', borderRadius: 11, paddingHorizontal: 14 },
+  profileLogoutText: { color: '#9F423A', fontSize: 13, fontWeight: '700' },
+  centered: { justifyContent: 'center', alignItems: 'center' },
+  bootSpinner: { marginTop: 18 },
+  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingBottom: 25 },
+  brandLine: { flexDirection: 'row', alignItems: 'center', gap: 9 , marginTop:40 },
+  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop:40 },
+  galleryButton: { height: 36, borderRadius: 11, backgroundColor: colors.mint, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 10, gap: 5 },
+  galleryButtonIcon: { color: colors.green, fontSize: 16 },
+  galleryButtonText: { color: colors.greenDark, fontSize: 11, fontWeight: '700' },
+  brandMark: { width: 34, height: 34, borderRadius: 11, backgroundColor: colors.green, alignItems: 'center', justifyContent: 'center' },
+  brandGlyph: { color: colors.white, fontSize: 20, fontWeight: '800', fontStyle: 'italic' },
+  brandName: { color: colors.ink, fontSize: 13, fontWeight: '800', letterSpacing: 1.15 },
+  brandAccent: { color: colors.green, fontWeight: '500' },
+  logoutButton: { minHeight: 37, borderRadius: 10, backgroundColor: colors.mint, borderWidth: 1, borderColor: '#D5E9DD', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 12 },
+  logoutButtonText: { color: colors.greenDark, fontSize: 12, fontWeight: '700' },
+  greeting: { marginBottom: 20 },
+  dateText: { color: colors.green, fontSize: 10, fontWeight: '800', letterSpacing: 1.45, marginBottom: 8 },
+  title: { color: colors.ink, fontSize: 27, lineHeight: 34, fontWeight: '700', letterSpacing: -0.8 },
+  subtitle: { color: colors.muted, fontSize: 14, marginTop: 6 },
+  liveLine: { height: 36, flexDirection: 'row', alignItems: 'center', marginBottom: 13, gap: 7 },
+  liveDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: '#35A875' },
+  liveLabel: { color: colors.greenDark, fontSize: 10, fontWeight: '800', letterSpacing: 1.2 },
+  pullHint: { marginLeft: 'auto', color: '#929D96', fontSize: 11 },
+  metricGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 11, marginBottom: 13 },
+  metricCard: { width: '48%', flexGrow: 1, minHeight: 118, backgroundColor: colors.white, borderRadius: 15, padding: 15, borderWidth: 1, borderColor: colors.line },
+  metricCardAccent: { backgroundColor: colors.green, borderColor: colors.green },
+  metricLabel: { color: colors.muted, fontSize: 9, letterSpacing: 1, fontWeight: '800' },
+  metricLabelAccent: { color: '#B9D7C8' },
+  metricValue: { color: colors.ink, fontSize: 28, fontWeight: '700', letterSpacing: -0.9, marginTop: 10 },
+  metricValueAccent: { color: colors.white },
+  metricNote: { color: '#8B9890', fontSize: 11, marginTop: 3 },
+  metricNoteAccent: { color: '#C5DFD0' },
+  shopHero: { backgroundColor: colors.greenDark, borderRadius: 19, padding: 20, marginBottom: 13 },
+  shopHeroTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  heroEyebrow: { color: '#B1D0C0', fontSize: 10, letterSpacing: 1, fontWeight: '700' },
+  heroShopName: { color: colors.white, fontSize: 21, fontWeight: '700', marginTop: 6 },
+  heroIcon: { width: 40, height: 40, borderRadius: 13, backgroundColor: 'rgba(255,255,255,0.12)', justifyContent: 'center', alignItems: 'center' },
+  heroIconText: { color: colors.white, fontSize: 22 },
+  heroNumberRow: { flexDirection: 'row', alignItems: 'baseline', marginTop: 23 },
+  heroNumber: { color: colors.white, fontSize: 36, fontWeight: '700', letterSpacing: -1 },
+  heroCapacity: { color: '#B9D1C4', fontSize: 12, marginLeft: 5 },
+  heroPercent: { color: '#E8B278', fontSize: 14, fontWeight: '700', marginLeft: 'auto' },
+  progressTrack: { height: 6, backgroundColor: 'rgba(255,255,255,0.16)', borderRadius: 5, marginTop: 10, overflow: 'hidden' },
+  progressFill: { height: 6, backgroundColor: '#E7B16F', borderRadius: 5 },
+  heroCaption: { color: '#AAC9B8', fontSize: 9, letterSpacing: 1.2, fontWeight: '700', marginTop: 9 },
+  chartCard: { backgroundColor: colors.white, borderRadius: 16, padding: 17, marginBottom: 20, borderWidth: 1, borderColor: colors.line },
+  chartHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  chartTitle: { color: colors.ink, fontSize: 16, fontWeight: '700' },
+  chartSubtitle: { color: colors.muted, fontSize: 11, marginTop: 4 },
+  legend: { flexDirection: 'row', gap: 11 },
+  legendItem: { flexDirection: 'row', alignItems: 'center', gap: 4 },
+  legendEntry: { width: 7, height: 7, borderRadius: 3, backgroundColor: colors.green },
+  legendExit: { width: 7, height: 7, borderRadius: 3, backgroundColor: '#D9A16B' },
+  legendText: { color: colors.muted, fontSize: 10 },
+  chartBars: { height: 137, flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between', marginTop: 12 },
+  chartColumn: { flex: 1, alignItems: 'center', justifyContent: 'flex-end' },
+  barPair: { height: 100, flexDirection: 'row', alignItems: 'flex-end', gap: 3 },
+  bar: { width: 8, borderTopLeftRadius: 4, borderTopRightRadius: 4 },
+  barEntry: { backgroundColor: colors.green },
+  barExit: { backgroundColor: '#D9A16B' },
+  chartLabel: { color: '#87938C', fontSize: 9, marginTop: 8, maxWidth: 34 },
+  chartEmpty: { height: 105, justifyContent: 'center', alignItems: 'center' },
+  sectionHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 6, marginBottom: 10 },
+  sectionTitle: { color: colors.ink, fontSize: 17, fontWeight: '700', letterSpacing: -0.25 },
+  sectionMeta: { color: '#98A29C', fontSize: 9, letterSpacing: 1, fontWeight: '800' },
+  listCard: { backgroundColor: colors.white, borderWidth: 1, borderColor: colors.line, borderRadius: 15, paddingHorizontal: 14, marginBottom: 20 },
+  shopRow: { flexDirection: 'row', alignItems: 'center', minHeight: 66, gap: 11 },
+  rowBorder: { borderTopWidth: 1, borderTopColor: '#EEF1EF' },
+  rankBadge: { width: 32, height: 32, borderRadius: 10, backgroundColor: '#F1F5F2', justifyContent: 'center', alignItems: 'center' },
+  rankText: { color: colors.green, fontWeight: '800', fontSize: 10 },
+  shopInfo: { flex: 1 },
+  shopName: { color: colors.ink, fontSize: 13, fontWeight: '600' },
+  shopCode: { color: colors.muted, fontSize: 10, marginTop: 4, letterSpacing: 0.1 },
+  occupancyPill: { backgroundColor: colors.mint, paddingHorizontal: 9, paddingVertical: 5, borderRadius: 8 },
+  occupancyText: { color: colors.green, fontSize: 10, fontWeight: '800' },
+  cameraRow: { flexDirection: 'row', alignItems: 'center', minHeight: 65, gap: 11 },
+  cameraIcon: { width: 32, height: 32, borderRadius: 10, backgroundColor: '#F1F5F2', alignItems: 'center', justifyContent: 'center' },
+  cameraIconText: { color: colors.green, fontSize: 16 },
+  statusGroup: { flexDirection: 'row', gap: 5, alignItems: 'center' },
+  statusDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: '#39A675' },
+  statusDotOffline: { backgroundColor: colors.orange },
+  statusText: { color: colors.green, fontSize: 9, fontWeight: '800' },
+  statusOffline: { color: colors.orange },
+  quickCountCard: { backgroundColor: colors.white, borderWidth: 1, borderColor: colors.line, borderRadius: 15, padding: 15, marginBottom: 20 },
+  quickCountHint: { color: colors.muted, fontSize: 12, marginBottom: 13 },
+  actionRow: { flexDirection: 'row', gap: 10 },
+  countButton: { flex: 1, minHeight: 52, borderRadius: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 },
+  entryButton: { backgroundColor: colors.green },
+  exitButton: { backgroundColor: '#F3EFE8' },
+  countButtonSign: { fontSize: 19, color: colors.white, fontWeight: '500' },
+  countButtonLabel: { color: colors.white, fontSize: 11, letterSpacing: 1, fontWeight: '800' },
+  exitButtonText: { color: colors.ink },
+  actionDisabled: { opacity: 0.55 },
+  resetButton: { alignItems: 'center', paddingTop: 14, paddingBottom: 2 },
+  resetText: { color: colors.red, fontSize: 11, fontWeight: '600' },
+  eventRow: { flexDirection: 'row', alignItems: 'center', minHeight: 62, gap: 11 },
+  eventMark: { width: 31, height: 31, borderRadius: 10, backgroundColor: colors.mint, justifyContent: 'center', alignItems: 'center' },
+  eventMarkExit: { backgroundColor: '#F6EEE5' },
+  eventMarkText: { color: colors.green, fontSize: 17, fontWeight: '700' },
+  eventMarkTextExit: { color: colors.orange },
+  eventCount: { color: colors.ink, fontSize: 13, fontWeight: '700' },
+  peakNote: { color: colors.muted, fontSize: 11, marginTop: -7, marginBottom: 14 },
+  emptyInline: { color: colors.muted, fontSize: 12, paddingVertical: 21, textAlign: 'center' },
+  emptyCard: { padding: 20, backgroundColor: colors.white, borderRadius: 15, borderWidth: 1, borderColor: colors.line, marginTop: 4 },
+  emptyTitle: { color: colors.ink, fontSize: 16, fontWeight: '700', marginBottom: 8 },
+  customerDashboard: { gap: 13 },
+  customerProfileCard: { backgroundColor: colors.white, borderRadius: 15, borderWidth: 1, borderColor: colors.line, padding: 15 },
+  customerProfileTop: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  customerIdentity: { flex: 1 },
+  customerNameRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 7 },
+  customerName: { color: colors.ink, fontSize: 18, fontWeight: '800' },
+  customerPassBadge: { color: colors.green, backgroundColor: colors.mint, borderRadius: 12, paddingHorizontal: 8, paddingVertical: 4, fontSize: 9, fontWeight: '800' },
+  customerPassBadgePending: { color: colors.muted, backgroundColor: '#EEF1EF' },
+  customerEmail: { color: colors.muted, fontSize: 11, marginTop: 5 },
+  customerBiometrics: { color: colors.green, fontSize: 10, lineHeight: 15, marginTop: 8 },
+  customerRegistered: { color: colors.muted, fontSize: 9, lineHeight: 14, marginTop: 4 },
+  customerPhoto: { width: 68, height: 84, borderRadius: 10, backgroundColor: colors.mint, borderWidth: 2, borderColor: '#D5E9DD' },
+  customerPhotoFallback: { alignItems: 'center', justifyContent: 'center' },
+  customerPhotoFallbackText: { color: colors.greenDark, fontSize: 28, fontWeight: '800' },
+  customerStatsRow: { flexDirection: 'row', gap: 9, marginTop: 14 },
+  customerStatCard: { flex: 1, backgroundColor: colors.canvas, borderRadius: 10, paddingHorizontal: 11, paddingVertical: 10 },
+  customerStatLabel: { color: colors.muted, fontSize: 8, letterSpacing: 0.6, fontWeight: '800' },
+  customerStatValue: { color: colors.green, fontSize: 22, fontWeight: '800', marginTop: 5 },
+  customerCheckInValue: { color: '#2A9A75' },
+  customerActivityCard: { backgroundColor: colors.white, borderRadius: 15, borderWidth: 1, borderColor: colors.line, padding: 14 },
+  customerActivityHeader: { gap: 11, paddingBottom: 13, borderBottomWidth: 1, borderBottomColor: colors.line },
+  customerActivityTitle: { color: colors.ink, fontSize: 16, lineHeight: 21, fontWeight: '800' },
+  customerActivitySubtitle: { color: colors.muted, fontSize: 10, lineHeight: 15, marginTop: 4 },
+  customerActivityActions: { flexDirection: 'row', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 8 },
+  customerRefreshButton: { minWidth: 86, minHeight: 38, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', borderRadius: 9, backgroundColor: '#EEF2F5', paddingHorizontal: 12 },
+  customerRefreshText: { color: colors.ink, fontSize: 11, fontWeight: '700' },
+  customerDeleteButton: { minHeight: 38, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#F1D4CE', backgroundColor: '#FFF2EF', borderRadius: 9, paddingHorizontal: 11 },
+  customerDeleteText: { color: '#9F423A', fontSize: 11, fontWeight: '700' },
+  customerActionDisabled: { opacity: 0.55 },
+  customerVisitHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6, paddingTop: 13, paddingBottom: 9 },
+  customerVisitHeadingText: { color: colors.greenDark, fontSize: 9, letterSpacing: 0.9, fontWeight: '800' },
+  customerVisitCard: { borderWidth: 1, borderColor: colors.line, borderRadius: 11, padding: 11, marginTop: 8, backgroundColor: '#FBFCFB' },
+  customerVisitTopRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  customerVisitName: { flex: 1 },
+  customerVisitTitle: { color: colors.ink, fontSize: 13, fontWeight: '700' },
+  customerVisitCode: { color: colors.muted, fontSize: 9, marginTop: 3 },
+  customerVisitCount: { color: colors.green, backgroundColor: colors.mint, borderRadius: 12, paddingHorizontal: 8, paddingVertical: 5, fontSize: 9, fontWeight: '800' },
+  customerVisitDetails: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 12 },
+  customerVisitTimes: { flex: 1, flexDirection: 'row', gap: 8 },
+  customerVisitTime: { flex: 1 },
+  customerVisitLabel: { color: colors.muted, fontSize: 8, fontWeight: '800', letterSpacing: 0.5 },
+  customerVisitValue: { color: colors.ink, fontSize: 9, lineHeight: 14, marginTop: 4 },
+  customerVisitSnapshot: { width: 48, height: 48, borderRadius: 8, backgroundColor: colors.canvas },
+  customerEmptyVisits: { color: colors.muted, fontSize: 11, textAlign: 'center', paddingVertical: 18 },
+  muted: { color: colors.muted, fontSize: 12 },
+  errorBanner: { backgroundColor: '#FFF2EF', borderColor: '#F1D4CE', borderWidth: 1, borderRadius: 13, padding: 14, marginBottom: 14 },
+  errorTitle: { color: '#9F423A', fontSize: 13, fontWeight: '700', marginBottom: 4 },
+  errorText: { color: '#8A5E59', fontSize: 12 },
+  retryText: { color: colors.green, fontSize: 12, fontWeight: '700', marginTop: 9 },
+  loadingPanel: { padding: 30, alignItems: 'center', gap: 10 },
+  footerText: { color: '#A0AAA3', fontSize: 10, textAlign: 'center', letterSpacing: 0.25, paddingVertical: 10 },
+  eyeIcon: { width: 20, height: 18, alignItems: 'center', justifyContent: 'center' },
+  eyeShape: { width: 17, height: 11, borderWidth: 1.5, borderColor: colors.muted, borderRadius: 9, alignItems: 'center', justifyContent: 'center' },
+  eyePupil: { width: 4, height: 4, borderRadius: 2, backgroundColor: colors.muted },
+  eyeSlash: { position: 'absolute', width: 22, height: 1.5, backgroundColor: colors.muted, transform: [{ rotate: '-42deg' }] },
+  gallerySafeArea: { flex: 1, backgroundColor: colors.canvas },
+  galleryHeader: { minHeight: 76, marginTop: 20, paddingHorizontal: 15, paddingVertical: 10, flexDirection: 'row', alignItems: 'center', borderBottomWidth: 1, borderBottomColor: colors.line, backgroundColor: colors.white },
+  galleryBack: { width: 38, height: 40, alignItems: 'flex-start', justifyContent: 'center' },
+  galleryBackText: { color: colors.green, fontSize: 34, lineHeight: 38 },
+  galleryHeading: { flex: 1, marginLeft: 1 },
+  galleryTitle: { color: colors.ink, fontSize: 18, fontWeight: '700' },
+  gallerySubtitle: { color: colors.muted, fontSize: 12, marginTop: 4 },
+  galleryRefresh: { paddingVertical: 9, paddingHorizontal: 11, borderRadius: 9, backgroundColor: colors.mint },
+  galleryRefreshText: { color: colors.green, fontSize: 11, fontWeight: '700' },
+  cameraFeedList: { paddingHorizontal: 16, paddingTop: 16, paddingBottom: 28 },
+  cameraFeedCard: { backgroundColor: colors.white, borderWidth: 1, borderColor: colors.line, borderRadius: 17, padding: 16, marginBottom: 16 },
+  cameraFeedTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 13 },
+  cameraFeedDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#35A875' },
+  cameraFeedDotOffline: { backgroundColor: colors.orange },
+  cameraFeedName: { flex: 1, color: colors.ink, fontSize: 14, fontWeight: '700' },
+  cameraFeedStatus: { borderWidth: 1, borderColor: '#CDE5D7', backgroundColor: colors.mint, borderRadius: 6, paddingVertical: 4, paddingHorizontal: 9 },
+  cameraFeedStatusOffline: { borderColor: '#F1D9BC', backgroundColor: '#FFF5E9' },
+  cameraFeedStatusText: { color: colors.green, fontSize: 10, fontWeight: '800' },
+  cameraFeedStatusTextOffline: { color: '#A86528' },
+  cameraFeedMeta: { color: colors.muted, fontSize: 12, marginBottom: 5 },
+  cameraFeedMetaValue: { color: colors.ink, fontWeight: '600' },
+  cameraPreview: { backgroundColor: '#F6F8F6', borderWidth: 1, borderColor: colors.line, borderRadius: 14, padding: 10, marginTop: 11 },
+  cameraPreviewLabel: { color: colors.muted, textAlign: 'center', fontSize: 10, letterSpacing: 0.8, marginBottom: 8 },
+  cameraPreviewImage: { width: '100%', height: 175, borderRadius: 9, backgroundColor: '#E8EEEA' },
+  cameraPreviewEmpty: { height: 140, alignItems: 'center', justifyContent: 'center' },
+  cameraFeedMuted: { color: colors.muted, fontSize: 12, textAlign: 'center' },
+  cameraFeedMessage: { minHeight: 150, alignItems: 'center', justifyContent: 'center', gap: 10, paddingHorizontal: 18 },
+  cameraFeedError: { color: colors.red, textAlign: 'center', fontSize: 13 },
+  cameraFeedRetry: { color: colors.green, fontWeight: '700', fontSize: 12 },
+  allSnapshotsButton: { height: 46, justifyContent: 'center', alignItems: 'center', borderRadius: 11, backgroundColor: colors.mint, marginTop: 2 },
+  allSnapshotsText: { color: colors.green, fontSize: 12, fontWeight: '700' },
+});

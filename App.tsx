@@ -30,14 +30,15 @@ import {
   Camera,
   CountEvent,
   Session,
-  Shop,
   ShopAnalytics,
+  ShopWithDetails,
   VenueAnalytics,
   writeSession,
 } from './src/api';
 import ManagementScreen from './src/ManagementScreen';
 import GalleryImageScreen from './src/GalleryImageScreen';
 import StallsScreen from './src/StallsScreen';
+import CustomerWalletScreen from './src/CustomerWalletScreen';
 
 const colors = {
   ink: '#15221E',
@@ -56,7 +57,7 @@ type DashboardData =
   | { kind: 'venue'; value: VenueAnalytics }
   | { kind: 'shop'; value: ShopAnalytics }
   | { kind: 'customer'; value: unknown; visits: unknown[] }
-  | { kind: 'unassigned'; shops: Shop[] };
+  | { kind: 'unassigned'; shops: ShopWithDetails[] };
 
 type AppTab = 'home' | 'stalls' | 'gallery' | 'activity' | 'profile';
 
@@ -108,14 +109,14 @@ function AppContent() {
         return;
       }
 
-      const shops = await request<Shop[]>('/api/v1/shops', activeSession.access_token);
+      const shops = await request<ShopWithDetails[]>('/api/v1/shops', activeSession.access_token);
       const assignedShopId = activeSession.shop_id ?? shops[0]?.id;
       if (assignedShopId === undefined) {
         setDashboard({ kind: 'unassigned', shops });
         return;
       }
       const result = await request<ShopAnalytics>(
-        `/api/v1/analytics/shops/${assignedShopId}`,
+        `/api/v1/analytics/shop/${assignedShopId}`,
         activeSession.access_token,
       );
       setDashboard({ kind: 'shop', value: result });
@@ -194,7 +195,7 @@ function AppContent() {
       if (__DEV__) {
         console.info('[ExhibitVision:login] Succeeded', {
           role: result.role,
-          assignedToShop: result.shop_id !== null,
+          assignedToShop: result.shop_id !== null && result.shop_id !== undefined,
           durationMs: Date.now() - startedAt,
         });
       }
@@ -550,6 +551,7 @@ function AppContent() {
               <CustomerProfileCard
                 profile={dashboard.value}
                 visits={dashboard.visits}
+                accessToken={session.access_token}
                 fallbackPhoto={session.profile_photo}
                 refreshing={refreshing}
                 onRefresh={() => void refresh()}
@@ -616,6 +618,7 @@ function BottomTabBar({
 function CustomerProfileCard({
   profile,
   visits,
+  accessToken,
   fallbackPhoto,
   refreshing,
   onRefresh,
@@ -623,6 +626,7 @@ function CustomerProfileCard({
 }: {
   profile: unknown;
   visits: unknown[];
+  accessToken: string;
   fallbackPhoto?: string | null;
   refreshing: boolean;
   onRefresh: () => void;
@@ -761,6 +765,7 @@ function CustomerProfileCard({
           </View>
         )) : <Text style={styles.customerEmptyVisits}>No exhibition visits recorded yet.</Text>}
       </View>
+      <CustomerWalletScreen accessToken={accessToken} visits={visitRows} />
     </View>
   );
 }
@@ -773,6 +778,10 @@ type CustomerVisitRow = {
   firstSeen: string;
   lastSeen: string;
   snapshot: string | null;
+  stallId: number | null;
+  brandId: number | null;
+  brandName: string | null;
+  brandCode: string | null;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -866,20 +875,52 @@ function buildCustomerVisitRows(visits: unknown[]): CustomerVisitRow[] {
   visits.forEach((value, index) => {
     const item = isRecord(value) ? value : {};
     const shop = isRecord(item.shop) ? item.shop : {};
+    const stallRecord = isRecord(item.stall) ? item.stall : shop;
+    const brand = [
+      item.brand,
+      item.brand_details,
+      item.brand_info,
+      item.brand_profile,
+      stallRecord.brand,
+      shop.brand,
+    ].find(isRecord) ?? {};
     const stall = getFirstString(item, ['shop_name', 'stall_name', 'name'])
+      ?? getFirstString(stallRecord, ['name', 'shop_name', 'stall_name'])
       ?? getFirstString(shop, ['name', 'shop_name', 'stall_name'])
       ?? `Stall visit ${index + 1}`;
     const stallCode = getFirstString(item, ['stall_code', 'shop_code'])
+      ?? getFirstString(stallRecord, ['stall_code', 'shop_code'])
       ?? getFirstString(shop, ['stall_code', 'shop_code'])
       ?? '';
-    const groupKey = String(item.shop_id ?? item.stall_id ?? shop.id ?? (stallCode || stall));
+    const stallId = getFirstNumber(item, ['stall_id', 'shop_id'])
+      ?? getFirstNumber(stallRecord, ['id', 'stall_id'])
+      ?? getFirstNumber(shop, ['id', 'shop_id']);
+    const brandId = getFirstNumber(item, ['brand_id'])
+      ?? getFirstNumber(brand, ['id', 'brand_id']);
+    const brandName = getFirstString(item, ['brand_name'])
+      ?? getFirstString(brand, ['name', 'brand_name', 'company_name']);
+    const brandCode = getFirstString(item, ['brand_code'])
+      ?? getFirstString(brand, ['brand_code']);
+    const groupKey = String(stallId ?? (stallCode || stall));
     const firstSeen = getFirstString(item, ['first_seen', 'first_seen_at', 'first_visit', 'visit_time', 'timestamp', 'created_at']) ?? '';
     const lastSeen = getFirstString(item, ['last_seen', 'last_seen_at', 'last_visit', 'visit_time', 'timestamp', 'created_at']) ?? '';
     const snapshot = getFirstString(item, ['camera_snapshot', 'snapshot_url', 'snapshot', 'image_url', 'photo_url']);
     const count = Math.max(0, getFirstNumber(item, ['checkin_count', 'check_in_count', 'visit_count', 'visits_count', 'total_check_ins', 'count']) ?? 1);
     const existing = rows.get(groupKey);
     if (!existing) {
-      rows.set(groupKey, { key: groupKey, stall, stallCode, checkInCount: count, firstSeen, lastSeen, snapshot });
+      rows.set(groupKey, {
+        key: groupKey,
+        stall,
+        stallCode,
+        checkInCount: count,
+        firstSeen,
+        lastSeen,
+        snapshot,
+        stallId,
+        brandId,
+        brandName,
+        brandCode,
+      });
       return;
     }
 
@@ -887,6 +928,9 @@ function buildCustomerVisitRows(visits: unknown[]): CustomerVisitRow[] {
     existing.firstSeen = chooseVisitTime(existing.firstSeen, firstSeen, 'earlier');
     existing.lastSeen = chooseVisitTime(existing.lastSeen, lastSeen, 'later');
     if (!existing.snapshot && snapshot) existing.snapshot = snapshot;
+    if (existing.brandId === null) existing.brandId = brandId;
+    if (existing.brandName === null) existing.brandName = brandName;
+    if (existing.brandCode === null) existing.brandCode = brandCode;
   });
   return [...rows.values()];
 }
@@ -1711,6 +1755,7 @@ function ProfileScreen({
   const [saving, setSaving] = useState(false);
   const [editFullName, setEditFullName] = useState('');
   const [editEmail, setEditEmail] = useState('');
+  const [editPassword, setEditPassword] = useState('');
   const [photoPreviewUri, setPhotoPreviewUri] = useState<string | null>(null);
   const [cameraVisible, setCameraVisible] = useState(false);
   const [cameraReady, setCameraReady] = useState(false);
@@ -1751,6 +1796,7 @@ function ProfileScreen({
   const startEditing = () => {
     setEditFullName(name);
     setEditEmail(email);
+    setEditPassword('');
     setUpdateError('');
     setEditing(true);
   };
@@ -1781,12 +1827,18 @@ function ProfileScreen({
       const endpoint = session.role === 'customer'
         ? '/api/v1/customers/me'
         : `/api/v1/users/${userId}`;
+      const updates: { full_name: string; email: string; password?: string } = {
+        full_name: fullName,
+        email: nextEmail,
+      };
+      if (editPassword) updates.password = editPassword;
       await request<unknown>(endpoint, session.access_token, {
         method: session.role === 'customer' ? 'PATCH' : 'PUT',
-        body: JSON.stringify({ full_name: fullName, email: nextEmail }),
+        body: JSON.stringify(updates),
       });
       setProfile((current) => ({ ...(current ?? {}), full_name: fullName, email: nextEmail }));
       setEditing(false);
+      setEditPassword('');
       try {
         await onProfileUpdated({ full_name: fullName, email: nextEmail });
       } catch (sessionError) {
@@ -1946,6 +1998,17 @@ function ProfileScreen({
               />
             </View>
             <View style={styles.profileField}>
+              <Text style={styles.profileFieldLabel}>NEW PASSWORD (OPTIONAL)</Text>
+              <TextInput
+                autoCapitalize="none"
+                editable={!saving}
+                onChangeText={setEditPassword}
+                secureTextEntry
+                style={styles.profileInput}
+                value={editPassword}
+              />
+            </View>
+            <View style={styles.profileField}>
               <Text style={styles.profileFieldLabel}>ACCOUNT TYPE</Text>
               <Text style={styles.profileFieldValue}>{role}</Text>
             </View>
@@ -1953,7 +2016,7 @@ function ProfileScreen({
               <Pressable
                 accessibilityRole="button"
                 disabled={saving}
-                onPress={() => setEditing(false)}
+                onPress={() => { setEditing(false); setEditPassword(''); }}
                 style={[styles.profileCancelButton, saving && styles.customerActionDisabled]}
               >
                 <Text style={styles.profileCancelText}>Cancel</Text>
@@ -2079,7 +2142,11 @@ function VenueDashboard({ analytics }: { analytics: VenueAnalytics }) {
     <>
       <View style={styles.metricGrid}>
         <MetricCard label="IN VENUE NOW" value={analytics.current_venue_occupancy} note="visitors" accent />
-        <MetricCard label="VISITS TODAY" value={analytics.total_venue_entries_today} note={`${analytics.total_venue_exits_today} exits`} />
+        <MetricCard
+          label="VISITS TODAY"
+          value={analytics.total_venue_entries_today}
+          note={`${analytics.total_venue_exits_today} exits · ${analytics.total_unique_visitors_today ?? 0} unique`}
+        />
         <MetricCard label="ACTIVE STALLS" value={analytics.total_shops} note="across venue" />
         <MetricCard label="CAMERAS ONLINE" value={`${analytics.online_cameras}/${analytics.total_cameras}`} note={`${analytics.offline_cameras} offline`} />
       </View>
@@ -2138,7 +2205,11 @@ function ShopDashboard({
       </View>
 
       <View style={styles.metricGrid}>
-        <MetricCard label="ENTRIES TODAY" value={analytics.total_entries_today} note="tracked visits" />
+        <MetricCard
+          label="ENTRIES TODAY"
+          value={analytics.total_entries_today}
+          note={`${analytics.unique_visitors_count ?? 0} unique visitors`}
+        />
         <MetricCard label="EXITS TODAY" value={analytics.total_exits_today} note="tracked exits" />
       </View>
 

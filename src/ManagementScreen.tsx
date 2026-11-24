@@ -26,15 +26,17 @@ import {
   UserRole,
   UserUpdate,
 } from './api';
+import CustomerManagementScreen from './CustomerManagementScreen';
 
-export type ManagementSection = 'shops' | 'users' | 'cameras';
+export type ManagementSection = 'shops' | 'users' | 'cameras' | 'customers';
 type Section = ManagementSection;
-type FormKind = ManagementSection;
+type FormKind = Exclude<ManagementSection, 'customers'>;
 
 const sections: { id: Section; label: string }[] = [
   { id: 'shops', label: 'Stalls' },
   { id: 'users', label: 'Users' },
   { id: 'cameras', label: 'Cameras' },
+  { id: 'customers', label: 'Customers' },
 ];
 
 export default function ManagementScreen({
@@ -59,7 +61,9 @@ export default function ManagementScreen({
   const [loadingForm, setLoadingForm] = useState(false);
   const [error, setError] = useState('');
   const [formError, setFormError] = useState('');
-  const [formKind, setFormKind] = useState<FormKind | null>(openCreateOnMount ? initialSection : null);
+  const [formKind, setFormKind] = useState<FormKind | null>(
+    openCreateOnMount && initialSection !== 'customers' ? initialSection : null,
+  );
   const [editingId, setEditingId] = useState<number | null>(null);
   const [fields, setFields] = useState<Record<string, string>>({});
   const [shopDropdownVisible, setShopDropdownVisible] = useState(false);
@@ -68,6 +72,7 @@ export default function ManagementScreen({
   const [checkingHealth, setCheckingHealth] = useState(false);
 
   const loadData = useCallback(async (target: Section = section) => {
+    if (target === 'customers') return;
     setLoading(true);
     setError('');
     try {
@@ -80,7 +85,7 @@ export default function ManagementScreen({
         ]);
         setUsers(result);
         setShops(shopList);
-      } else {
+      } else if (target === 'cameras') {
         const [result, shopList] = await Promise.all([
           request<Camera[]>('/api/v1/cameras', session.access_token),
           request<ShopWithDetails[]>('/api/v1/shops', session.access_token),
@@ -399,21 +404,34 @@ export default function ManagementScreen({
             : item.id === 'shops' || isSuperadmin;
           if (!visible) return null;
           return (
-            <Pressable key={item.id} onPress={() => setSection(item.id)} style={[styles.sectionButton, section === item.id && styles.sectionButtonActive]}>
+            <Pressable
+              key={item.id}
+              onPress={() => { setError(''); setSection(item.id); }}
+              style={[styles.sectionButton, section === item.id && styles.sectionButtonActive]}
+            >
               <Text style={[styles.sectionText, section === item.id && styles.sectionTextActive]}>{item.label}</Text>
             </Pressable>
           );
         })}
       </View>
       <View style={styles.toolbar}>
-        <Text style={styles.sectionTitle}>{section === 'shops' ? 'Stalls' : section === 'users' ? ownersOnly ? 'Owners' : 'Users' : 'Cameras'}</Text>
+        <Text style={styles.sectionTitle}>
+          {section === 'shops' ? 'Stalls' : section === 'users' ? ownersOnly ? 'Owners' : 'Users' : section === 'customers' ? 'Customer accounts' : 'Cameras'}
+        </Text>
         <View style={styles.actions}>
           {!ownersOnly ? <Action label={checkingHealth ? 'Checking…' : 'API status'} disabled={checkingHealth} onPress={() => void checkHealth()} /> : null}
-          {isSuperadmin ? <Action label={`Add ${section === 'shops' ? 'stall' : section === 'users' ? ownersOnly ? 'owner' : 'user' : 'camera'}`} onPress={() => void openForm(section)} /> : null}
+          {isSuperadmin && section !== 'customers' ? (
+            <Action
+              label={`Add ${section === 'shops' ? 'stall' : section === 'users' ? ownersOnly ? 'owner' : 'user' : 'camera'}`}
+              onPress={() => void openForm(section)}
+            />
+          ) : null}
         </View>
       </View>
       {error ? <Text style={styles.error}>{error}</Text> : null}
-      {loading ? (
+      {section === 'customers' ? (
+        <CustomerManagementScreen session={session} />
+      ) : loading ? (
         <View style={styles.loading}><ActivityIndicator color="#176B52" /><Text style={styles.muted}>Loading…</Text></View>
       ) : (
         <ScrollView contentContainerStyle={styles.list}>

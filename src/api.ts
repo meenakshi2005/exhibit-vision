@@ -25,8 +25,9 @@ export type CameraStatus = 'ONLINE' | 'OFFLINE' | 'ERROR';
 
 export interface Session {
   access_token: string;
+  token_type?: string;
   role: UserRole;
-  shop_id: number | null;
+  shop_id?: number | null;
   email: string;
   full_name: string;
   user_id?: number | null;
@@ -41,6 +42,7 @@ export interface Shop {
   description?: string | null;
   current_occupancy: number;
   max_capacity: number;
+  unique_visitors_count?: number;
 }
 
 export interface ShopWithDetails extends Shop {
@@ -76,6 +78,7 @@ export interface User {
   role: UserRole;
   is_active: boolean;
   shop_id: number | null;
+  profile_photo?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -87,6 +90,7 @@ export interface UserCreate {
   role?: UserRole;
   is_active?: boolean;
   shop_id?: number | null;
+  profile_photo?: string | null;
 }
 
 export interface UserUpdate {
@@ -96,6 +100,24 @@ export interface UserUpdate {
   role?: UserRole | null;
   is_active?: boolean | null;
   shop_id?: number | null;
+  profile_photo?: string | null;
+}
+
+export interface CustomerUpdate {
+  email?: string;
+  full_name?: string;
+  password?: string;
+  is_active?: boolean;
+  profile_photo?: string | null;
+}
+
+export interface SaveBrandCard {
+  notes?: string | null;
+  saved_source?: string;
+}
+
+export interface SavedBrandNotesUpdate {
+  notes: string | null;
 }
 
 export interface HourlyTrafficPoint {
@@ -112,11 +134,11 @@ export interface Camera {
   camera_type: CameraType;
   status: CameraStatus;
   device_uid?: string | null;
-  token?: string;
+  token: string;
   ip_address?: string | null;
   last_seen?: string | null;
   last_frame_path?: string | null;
-  created_at?: string;
+  created_at: string;
 }
 
 export interface CameraCreate {
@@ -159,9 +181,13 @@ export interface HealthStatus {
 
 export interface CountEvent {
   id: number;
+  shop_id: number;
+  camera_id: number;
   event_type: CameraType;
   count_delta: number;
   person_count: number;
+  confidence?: number | null;
+  snapshot_path?: string | null;
   timestamp: string;
 }
 
@@ -173,6 +199,7 @@ export interface VenueAnalytics {
   total_venue_entries_today: number;
   total_venue_exits_today: number;
   current_venue_occupancy: number;
+  total_unique_visitors_today?: number;
   busiest_shops: {
     shop_id: number;
     stall_code: string;
@@ -194,6 +221,7 @@ export interface ShopAnalytics {
   capacity_percentage: number;
   total_entries_today: number;
   total_exits_today: number;
+  unique_visitors_count?: number;
   peak_hour: string | null;
   estimated_dwell_minutes: number | null;
   hourly_traffic: HourlyTrafficPoint[];

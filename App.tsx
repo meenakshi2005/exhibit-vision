@@ -520,7 +520,7 @@ function AppContent() {
             <View style={styles.liveLine}>
               <View style={styles.liveDot} />
               <Text style={styles.liveLabel}>{session.role === 'customer' ? 'CUSTOMER PASS' : 'LIVE OVERVIEW'}</Text>
-              <Text style={styles.pullHint}>Pull down to refresh</Text>
+              {/* <Text style={styles.pullHint}>Pull down to refresh</Text> */}
             </View>
 
             {dashboardError ? (
@@ -651,6 +651,9 @@ function CustomerProfileCard({
   const totalCheckIns = getFirstNumber(data, ['total_check_ins', 'total_checkins', 'total_check_in_count', 'check_in_count', 'total_visits'])
     ?? visitRows.reduce((total, visit) => total + visit.checkInCount, 0);
   const registeredAt = formatCustomerTime(getFirstString(data, ['registered_at', 'registration_date', 'created_at']));
+  const [customerSection, setCustomerSection] = useState<'cards' | 'footfall'>('footfall');
+  const [savedCardCount, setSavedCardCount] = useState(0);
+  const handleSavedCardCountChange = useCallback((count: number) => setSavedCardCount(count), []);
 
   return (
     <View style={styles.customerDashboard}>
@@ -695,11 +698,43 @@ function CustomerProfileCard({
         </View>
       </View>
 
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.customerSectionTabs}>
+        <Pressable
+          accessibilityRole="tab"
+          accessibilityState={{ selected: customerSection === 'cards' }}
+          onPress={() => setCustomerSection('cards')}
+          style={[styles.customerSectionTab, customerSection === 'cards' && styles.customerSectionTabActive]}
+        >
+          <Text style={[styles.customerSectionTabIcon, customerSection === 'cards' && styles.customerSectionTabTextActive]}>▯</Text>
+          <Text style={[styles.customerSectionTabText, customerSection === 'cards' && styles.customerSectionTabTextActive]}>
+            Saved Brand Cards
+          </Text>
+          <Text style={[styles.customerSectionTabCount, customerSection === 'cards' && styles.customerSectionTabCountActive]}>
+            {savedCardCount}
+          </Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="tab"
+          accessibilityState={{ selected: customerSection === 'footfall' }}
+          onPress={() => setCustomerSection('footfall')}
+          style={[styles.customerSectionTab, customerSection === 'footfall' && styles.customerSectionTabActive]}
+        >
+          <Text style={[styles.customerSectionTabIcon, customerSection === 'footfall' && styles.customerSectionTabTextActive]}>⌂</Text>
+          <Text style={[styles.customerSectionTabText, customerSection === 'footfall' && styles.customerSectionTabTextActive]}>
+          Stall Footfall History
+          </Text>
+          <Text style={[styles.customerSectionTabCount, customerSection === 'footfall' && styles.customerSectionTabCountActive]}>
+            {totalCheckIns}
+          </Text>
+        </Pressable>
+      </ScrollView>
+
+      <View style={customerSection === 'footfall' ? undefined : styles.customerSectionHidden}>
       <View style={styles.customerActivityCard}>
         <View style={styles.customerActivityHeader}>
           <View>
-            <Text style={styles.customerActivityTitle}>My Exhibition Activity &amp; Visited Stalls</Text>
-            <Text style={styles.customerActivitySubtitle}>Your recorded visits across exhibition cameras</Text>
+            <Text style={styles.customerActivityTitle}>My Exhibition Stalls &amp; Footfall History</Text>
+            <Text style={styles.customerActivitySubtitle}>Stalls and pavilions you have entered during the exhibition</Text>
           </View>
           <View style={styles.customerActivityActions}>
             <Pressable
@@ -731,25 +766,37 @@ function CustomerProfileCard({
           <View key={visit.key} style={styles.customerVisitCard}>
             <View style={styles.customerVisitTopRow}>
               <View style={styles.customerVisitName}>
-                <Text numberOfLines={1} style={styles.customerVisitTitle}>{visit.stall}</Text>
+                <Text style={styles.customerVisitTitle}>{visit.stall}</Text>
                 {visit.stallCode ? <Text style={styles.customerVisitCode}>{visit.stallCode}</Text> : null}
               </View>
               <Text style={styles.customerVisitCount}>
                 {visit.checkInCount} {visit.checkInCount === 1 ? 'visit' : 'visits'}
               </Text>
             </View>
+            {visit.brandName || visit.industry ? (
+              <View style={styles.customerVisitBrandDetails}>
+                {visit.brandName ? (
+                  <Text style={styles.customerVisitBrandText}>
+                    <Text style={styles.customerVisitBrandLabel}>Brand: </Text>{visit.brandName}
+                  </Text>
+                ) : null}
+                {visit.industry ? <Text style={styles.customerVisitIndustry}>Industry: {visit.industry}</Text> : null}
+              </View>
+            ) : null}
             <View style={styles.customerVisitDetails}>
               <View style={styles.customerVisitTimes}>
+                {visit.checkInCount > 1 ? (
+                  <View style={styles.customerVisitTime}>
+                    <Text style={styles.customerVisitLabel}>FIRST SEEN</Text>
+                    <Text style={styles.customerVisitValue}>
+                      {formatCustomerTime(visit.firstSeen) || '—'}
+                    </Text>
+                  </View>
+                ) : null}
                 <View style={styles.customerVisitTime}>
-                  <Text style={styles.customerVisitLabel}>FIRST SEEN</Text>
-                  <Text numberOfLines={2} style={styles.customerVisitValue}>
-                    {formatCustomerTime(visit.firstSeen) || '—'}
-                  </Text>
-                </View>
-                <View style={styles.customerVisitTime}>
-                  <Text style={styles.customerVisitLabel}>LAST SEEN</Text>
-                  <Text numberOfLines={2} style={styles.customerVisitValue}>
-                    {formatCustomerTime(visit.lastSeen) || '—'}
+                  <Text style={styles.customerVisitLabel}>{visit.checkInCount > 1 ? 'LAST SEEN' : 'VISIT TIME'}</Text>
+                  <Text style={styles.customerVisitValue}>
+                    {formatCustomerTime(visit.checkInCount > 1 ? visit.lastSeen : visit.firstSeen || visit.lastSeen) || '—'}
                   </Text>
                 </View>
               </View>
@@ -763,9 +810,22 @@ function CustomerProfileCard({
               ) : null}
             </View>
           </View>
-        )) : <Text style={styles.customerEmptyVisits}>No exhibition visits recorded yet.</Text>}
+        )) : (
+          <View style={styles.customerEmptyVisitState}>
+            <Text style={styles.customerEmptyVisitIcon}>⌂</Text>
+            <Text style={styles.customerEmptyVisitTitle}>No stall visits recorded yet</Text>
+            <Text style={styles.customerEmptyVisitHint}>Walk past any exhibition stall camera to automatically record your check-in!</Text>
+          </View>
+        )}
       </View>
-      <CustomerWalletScreen accessToken={accessToken} visits={visitRows} />
+      </View>
+      <View style={customerSection === 'cards' ? undefined : styles.customerSectionHidden}>
+        <CustomerWalletScreen
+          accessToken={accessToken}
+          onCountChange={handleSavedCardCountChange}
+          visits={visitRows}
+        />
+      </View>
     </View>
   );
 }
@@ -778,6 +838,7 @@ type CustomerVisitRow = {
   firstSeen: string;
   lastSeen: string;
   snapshot: string | null;
+  industry: string | null;
   stallId: number | null;
   brandId: number | null;
   brandName: string | null;
@@ -901,9 +962,18 @@ function buildCustomerVisitRows(visits: unknown[]): CustomerVisitRow[] {
       ?? getFirstString(brand, ['name', 'brand_name', 'company_name']);
     const brandCode = getFirstString(item, ['brand_code'])
       ?? getFirstString(brand, ['brand_code']);
+    const industry = getFirstString(item, ['industry', 'brand_industry', 'category'])
+      ?? getFirstString(brand, ['industry', 'category', 'sector'])
+      ?? getFirstString(stallRecord, ['industry', 'category']);
     const groupKey = String(stallId ?? (stallCode || stall));
-    const firstSeen = getFirstString(item, ['first_seen', 'first_seen_at', 'first_visit', 'visit_time', 'timestamp', 'created_at']) ?? '';
-    const lastSeen = getFirstString(item, ['last_seen', 'last_seen_at', 'last_visit', 'visit_time', 'timestamp', 'created_at']) ?? '';
+    const checkIn = isRecord(item.check_in) ? item.check_in : isRecord(item.checkin) ? item.checkin : {};
+    const timeFields = ['visit_time', 'visit_datetime', 'visit_date', 'visited_at', 'check_in_at', 'checkin_at', 'check_in_time', 'checkin_time', 'check_in_timestamp', 'timestamp', 'created_at', 'createdAt'];
+    const firstSeen = getFirstString(item, ['first_seen', 'first_seen_at', 'first_visit', ...timeFields])
+      ?? getFirstString(checkIn, ['first_seen', 'first_seen_at', ...timeFields])
+      ?? '';
+    const lastSeen = getFirstString(item, ['last_seen', 'last_seen_at', 'last_visit', ...timeFields])
+      ?? getFirstString(checkIn, ['last_seen', 'last_seen_at', ...timeFields])
+      ?? '';
     const snapshot = getFirstString(item, ['camera_snapshot', 'snapshot_url', 'snapshot', 'image_url', 'photo_url']);
     const count = Math.max(0, getFirstNumber(item, ['checkin_count', 'check_in_count', 'visit_count', 'visits_count', 'total_check_ins', 'count']) ?? 1);
     const existing = rows.get(groupKey);
@@ -916,6 +986,7 @@ function buildCustomerVisitRows(visits: unknown[]): CustomerVisitRow[] {
         firstSeen,
         lastSeen,
         snapshot,
+        industry,
         stallId,
         brandId,
         brandName,
@@ -929,10 +1000,18 @@ function buildCustomerVisitRows(visits: unknown[]): CustomerVisitRow[] {
     existing.lastSeen = chooseVisitTime(existing.lastSeen, lastSeen, 'later');
     if (!existing.snapshot && snapshot) existing.snapshot = snapshot;
     if (existing.brandId === null) existing.brandId = brandId;
-    if (existing.brandName === null) existing.brandName = brandName;
+    existing.brandName = mergeVisitValues(existing.brandName, brandName);
     if (existing.brandCode === null) existing.brandCode = brandCode;
+    existing.industry = mergeVisitValues(existing.industry, industry);
   });
   return [...rows.values()];
+}
+
+function mergeVisitValues(current: string | null, candidate: string | null): string | null {
+  if (!candidate) return current;
+  if (!current) return candidate;
+  const values = current.split(' · ');
+  return values.includes(candidate) ? current : `${current} · ${candidate}`;
 }
 
 function chooseVisitTime(current: string, candidate: string, direction: 'earlier' | 'later'): string {
@@ -949,7 +1028,19 @@ function chooseVisitTime(current: string, candidate: string, direction: 'earlier
 function formatCustomerTime(value: string | null): string {
   if (!value) return '';
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+  return Number.isNaN(date.getTime())
+    ? value
+    : new Intl.DateTimeFormat('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: true,
+      timeZone: 'Asia/Kolkata',
+      timeZoneName: 'short',
+    }).format(date);
 }
 
 function RecentActivityScreen({
@@ -2466,6 +2557,15 @@ const styles = StyleSheet.create({
   customerStatLabel: { color: colors.muted, fontSize: 8, letterSpacing: 0.6, fontWeight: '800' },
   customerStatValue: { color: colors.green, fontSize: 22, fontWeight: '800', marginTop: 5 },
   customerCheckInValue: { color: '#2A9A75' },
+  customerSectionTabs: { gap: 9, paddingBottom: 8, borderBottomWidth: 1, borderBottomColor: colors.line },
+  customerSectionTab: { minHeight: 38, flexDirection: 'row', alignItems: 'center', gap: 7, borderRadius: 12, backgroundColor: '#EEF2F5', paddingHorizontal: 12 },
+  customerSectionTabActive: { backgroundColor: '#5744E8' },
+  customerSectionTabIcon: { color: colors.muted, fontSize: 14, fontWeight: '700' },
+  customerSectionTabText: { color: colors.muted, fontSize: 11, fontWeight: '700' },
+  customerSectionTabTextActive: { color: colors.white },
+  customerSectionTabCount: { color: '#5744E8', backgroundColor: '#E1DEFF', borderRadius: 10, minWidth: 19, textAlign: 'center', paddingHorizontal: 5, paddingVertical: 2, fontSize: 9, fontWeight: '800' },
+  customerSectionTabCountActive: { color: colors.white, backgroundColor: '#4033C7' },
+  customerSectionHidden: { display: 'none' },
   customerActivityCard: { backgroundColor: colors.white, borderRadius: 15, borderWidth: 1, borderColor: colors.line, padding: 14 },
   customerActivityHeader: { gap: 11, paddingBottom: 13, borderBottomWidth: 1, borderBottomColor: colors.line },
   customerActivityTitle: { color: colors.ink, fontSize: 16, lineHeight: 21, fontWeight: '800' },
@@ -2484,13 +2584,20 @@ const styles = StyleSheet.create({
   customerVisitTitle: { color: colors.ink, fontSize: 13, fontWeight: '700' },
   customerVisitCode: { color: colors.muted, fontSize: 9, marginTop: 3 },
   customerVisitCount: { color: colors.green, backgroundColor: colors.mint, borderRadius: 12, paddingHorizontal: 8, paddingVertical: 5, fontSize: 9, fontWeight: '800' },
+  customerVisitBrandDetails: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 7, marginTop: 9 },
+  customerVisitBrandText: { color: colors.ink, fontSize: 10 },
+  customerVisitBrandLabel: { color: colors.muted },
+  customerVisitIndustry: { color: '#52635A', backgroundColor: colors.mint, borderRadius: 10, paddingHorizontal: 8, paddingVertical: 4, fontSize: 9 },
   customerVisitDetails: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 12 },
   customerVisitTimes: { flex: 1, flexDirection: 'row', gap: 8 },
   customerVisitTime: { flex: 1 },
   customerVisitLabel: { color: colors.muted, fontSize: 8, fontWeight: '800', letterSpacing: 0.5 },
   customerVisitValue: { color: colors.ink, fontSize: 9, lineHeight: 14, marginTop: 4 },
   customerVisitSnapshot: { width: 48, height: 48, borderRadius: 8, backgroundColor: colors.canvas },
-  customerEmptyVisits: { color: colors.muted, fontSize: 11, textAlign: 'center', paddingVertical: 18 },
+  customerEmptyVisitState: { alignItems: 'center', justifyContent: 'center', minHeight: 150, borderWidth: 1, borderColor: colors.line, borderRadius: 12, backgroundColor: colors.canvas, marginTop: 8, padding: 18 },
+  customerEmptyVisitIcon: { color: '#A8B1B8', fontSize: 35, lineHeight: 43, marginBottom: 4 },
+  customerEmptyVisitTitle: { color: colors.ink, fontSize: 13, fontWeight: '700', textAlign: 'center' },
+  customerEmptyVisitHint: { color: colors.muted, fontSize: 10, lineHeight: 15, marginTop: 6, textAlign: 'center' },
   muted: { color: colors.muted, fontSize: 12 },
   errorBanner: { backgroundColor: '#FFF2EF', borderColor: '#F1D4CE', borderWidth: 1, borderRadius: 13, padding: 14, marginBottom: 14 },
   errorTitle: { color: '#9F423A', fontSize: 13, fontWeight: '700', marginBottom: 4 },

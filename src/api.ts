@@ -71,6 +71,131 @@ export interface ShopUpdate {
   max_capacity?: number | null;
 }
 
+export type ExhibitionStatus = 'DRAFT' | 'UPCOMING' | 'ACTIVE' | 'COMPLETED' | 'ARCHIVED';
+
+export interface Exhibition {
+  id: number;
+  exhibition_id: string;
+  name: string;
+  venue_id: number;
+  venue_name?: string | null;
+  theme?: string | null;
+  description?: string | null;
+  start_date: string;
+  end_date: string;
+  status: ExhibitionStatus;
+  banner_url?: string | null;
+  expected_visitors?: number | null;
+  is_active: boolean;
+  total_stalls?: number | null;
+  total_footfall?: number | null;
+  unique_visitors?: number | null;
+  current_occupancy?: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Venue {
+  id: number;
+  venue_code: string;
+  name: string;
+  address?: string | null;
+  city: string;
+  state?: string | null;
+  country: string;
+  total_area_sqft?: number | null;
+  contact_person?: string | null;
+  contact_email?: string | null;
+  contact_phone?: string | null;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Hall {
+  id: number;
+  venue_id: number;
+  hall_code: string;
+  name: string;
+  floor_number: number;
+  dimensions?: string | null;
+  max_capacity: number;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MasterStall {
+  id: number;
+  stall_code: string;
+  name: string;
+  hall_id?: number | null;
+  floor_zone: string;
+  dimensions?: string | null;
+  max_capacity: number;
+  is_active: boolean;
+  current_occupancy: number;
+  total_entries: number;
+  total_exits: number;
+  unique_visitors_count: number;
+  current_brand_name?: string | null;
+  current_brand_id?: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Brand {
+  id: number;
+  brand_code: string;
+  name: string;
+  logo_url?: string | null;
+  industry?: string | null;
+  website?: string | null;
+  contact_email?: string | null;
+  contact_phone?: string | null;
+  description?: string | null;
+  is_active: boolean;
+  total_allocations?: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Exhibitor {
+  id: number;
+  exhibitor_code: string;
+  company_name: string;
+  contact_person?: string | null;
+  email: string;
+  phone?: string | null;
+  address?: string | null;
+  city?: string | null;
+  country: string;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StallAssignment {
+  id: number;
+  stall_id: number;
+  exhibition_id: number;
+  brand_id?: number | null;
+  exhibitor_id?: number | null;
+  assigned_admin_user_id?: number | null;
+  stall_display_name?: string | null;
+  valid_from: string;
+  valid_to?: string | null;
+  is_active: boolean;
+  notes?: string | null;
+  stall_code?: string | null;
+  stall_name?: string | null;
+  brand_name?: string | null;
+  brand_code?: string | null;
+  exhibitor_name?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface User {
   id: number;
   email: string;

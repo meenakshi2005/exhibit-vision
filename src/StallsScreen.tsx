@@ -8,20 +8,28 @@ import {
   Text,
   View,
 } from 'react-native';
-import { request, Session, ShopWithDetails } from './api';
+import { Exhibition, MasterStall, request, Session, ShopWithDetails } from './api';
+import ExhibitionPicker from './ExhibitionPicker';
 
 export default function StallsScreen({
   session,
+  exhibitions,
+  selectedExhibitionId,
+  onSelectExhibition,
   onManage,
   onManageOwners,
   onAddStall,
 }: {
   session: Session;
+  exhibitions: Exhibition[];
+  selectedExhibitionId: number | null;
+  onSelectExhibition: (exhibitionId: number | null) => void;
   onManage: () => void;
   onManageOwners: () => void;
   onAddStall: () => void;
 }) {
   const [shops, setShops] = useState<ShopWithDetails[]>([]);
+  const [masterStalls, setMasterStalls] = useState<MasterStall[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
@@ -29,16 +37,28 @@ export default function StallsScreen({
 
   const loadShops = useCallback(async (showRefreshIndicator = false) => {
     if (showRefreshIndicator) setRefreshing(true);
+    setLoading(true);
+    if (!showRefreshIndicator) {
+      if (isSuperadmin) setMasterStalls([]);
+      else setShops([]);
+    }
     setError('');
     try {
-      setShops(await request<ShopWithDetails[]>('/api/v1/shops', session.access_token));
+      if (isSuperadmin) {
+        const query = selectedExhibitionId === null ? '' : `?exhibition_id=${selectedExhibitionId}`;
+        setMasterStalls(await request<MasterStall[]>(`/api/v1/master/stalls${query}`, session.access_token));
+        setShops([]);
+      } else {
+        setShops(await request<ShopWithDetails[]>('/api/v1/shops', session.access_token));
+        setMasterStalls([]);
+      }
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Could not load stalls.');
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [session.access_token]);
+  }, [isSuperadmin, selectedExhibitionId, session.access_token]);
 
   useEffect(() => {
     const timer = setTimeout(() => void loadShops(), 0);
@@ -61,6 +81,13 @@ export default function StallsScreen({
           <Text style={styles.manageButtonText}>Manage</Text>
         </Pressable>
       </View>
+      {isSuperadmin ? (
+        <ExhibitionPicker
+          exhibitions={exhibitions}
+          selectedId={selectedExhibitionId}
+          onSelect={onSelectExhibition}
+        />
+      ) : null}
       {error ? (
         <View style={styles.errorCard}>
           <Text style={styles.errorTitle}>Could not load stalls</Text>
@@ -68,14 +95,18 @@ export default function StallsScreen({
           <Pressable onPress={() => void loadShops(true)}><Text style={styles.retry}>Try again</Text></Pressable>
         </View>
       ) : null}
-      {loading && !shops.length ? (
+      {loading && !(isSuperadmin ? masterStalls.length : shops.length) ? (
         <View style={styles.loading}><ActivityIndicator color="#176B52" /><Text style={styles.muted}>Loading stalls…</Text></View>
       ) : (
         <ScrollView
           contentContainerStyle={styles.list}
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void loadShops(true)} tintColor="#176B52" />}
         >
-          <Text style={styles.summary}>{shops.length} {shops.length === 1 ? 'stall' : 'stalls'} in your venue</Text>
+          <Text style={styles.summary}>
+            {isSuperadmin
+              ? `${masterStalls.length} ${masterStalls.length === 1 ? 'stall' : 'stalls'}${selectedExhibitionId === null ? ' across all exhibitions' : ` in ${exhibitions.find((exhibition) => exhibition.id === selectedExhibitionId)?.name ?? 'selected exhibition'}`}`
+              : `${shops.length} ${shops.length === 1 ? 'stall' : 'stalls'} in your venue`}
+          </Text>
           {isSuperadmin ? (
             <View style={styles.quickActions}>
               <Pressable accessibilityRole="button" onPress={onManageOwners} style={styles.quickAction}>
@@ -86,7 +117,46 @@ export default function StallsScreen({
               </Pressable>
             </View>
           ) : null}
-          {shops.map((shop) => {
+          {isSuperadmin ? masterStalls.map((stall) => {
+            const occupancy = stall.max_capacity > 0
+              ? Math.max(0, Math.min(100, stall.current_occupancy / stall.max_capacity * 100))
+              : 0;
+            return (
+              <View key={stall.id} style={styles.card}>
+                <View style={styles.cardHeader}>
+                  <View style={styles.cardName}>
+                    <Text style={styles.shopName}>{stall.name}</Text>
+                    <Text style={styles.shopMeta}>{stall.stall_code} · {stall.floor_zone}</Text>
+                  </View>
+                  <View style={styles.capacityPill}>
+                    <Text style={styles.capacityText}>{Math.round(occupancy)}%</Text>
+                  </View>
+                </View>
+                <View style={styles.occupancyRow}>
+                  <Text style={styles.occupancyLabel}>OCCUPANCY</Text>
+                  <Text style={styles.occupancyValue}>{stall.current_occupancy} / {stall.max_capacity}</Text>
+                </View>
+                <View style={styles.track}><View style={[styles.fill, { width: `${occupancy}%` }]} /></View>
+                <View style={styles.metrics}>
+                  <View style={styles.metric}>
+                    <Text style={styles.metricValue}>{stall.total_entries}</Text>
+                    <Text style={styles.metricLabel}>ENTRIES</Text>
+                  </View>
+                  <View style={styles.metric}>
+                    <Text style={styles.metricValue}>{stall.total_exits}</Text>
+                    <Text style={styles.metricLabel}>EXITS</Text>
+                  </View>
+                  <View style={styles.metric}>
+                    <Text style={styles.metricValue}>{stall.unique_visitors_count}</Text>
+                    <Text style={styles.metricLabel}>UNIQUE VISITORS</Text>
+                  </View>
+                </View>
+                <Text style={styles.ownerLine}>
+                  {stall.current_brand_name ? `Brand: ${stall.current_brand_name}` : `Hall: ${stall.hall_id ?? 'Not assigned'} · ${stall.is_active ? 'Active' : 'Inactive'}`}
+                </Text>
+              </View>
+            );
+          }) : shops.map((shop) => {
             const occupancy = shop.max_capacity > 0
               ? Math.max(0, Math.min(100, shop.current_occupancy / shop.max_capacity * 100))
               : 0;
@@ -127,10 +197,14 @@ export default function StallsScreen({
               </View>
             );
           })}
-          {!shops.length && !error && isSuperadmin ? (
+          {!masterStalls.length && !error && isSuperadmin ? (
             <View style={styles.empty}>
-              <Text style={styles.emptyTitle}>No stalls yet</Text>
-              <Text style={styles.muted}>Create a stall to start monitoring venue traffic.</Text>
+              <Text style={styles.emptyTitle}>{selectedExhibitionId === null ? 'No stalls yet' : 'No stalls in this exhibition'}</Text>
+              <Text style={styles.muted}>
+                {selectedExhibitionId === null
+                  ? 'Create a stall to start monitoring venue traffic.'
+                  : 'Assign stalls to this exhibition to see them here.'}
+              </Text>
               <Pressable accessibilityRole="button" onPress={onAddStall} style={styles.createButton}>
                 <Text style={styles.createButtonText}>Create a stall</Text>
               </Pressable>

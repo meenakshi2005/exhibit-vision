@@ -24,6 +24,7 @@ import {
   ApiError,
   clearSession,
   apiAssetUrl,
+  Exhibition,
   getApiUrl,
   readSession,
   request,
@@ -37,6 +38,7 @@ import {
 } from './src/api';
 import ManagementScreen from './src/ManagementScreen';
 import GalleryImageScreen from './src/GalleryImageScreen';
+import ExhibitionPicker from './src/ExhibitionPicker';
 import StallsScreen from './src/StallsScreen';
 import CustomerWalletScreen from './src/CustomerWalletScreen';
 
@@ -72,7 +74,7 @@ export default function App() {
 function AppContent() {
   const [session, setSession] = useState<Session | null>(null);
   const [booting, setBooting] = useState(true);
-  const [email, setEmail] = useState('superadmin@exhibit.com');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
   const [profilePhotoUri, setProfilePhotoUri] = useState('');
@@ -80,9 +82,11 @@ function AppContent() {
   const [signingIn, setSigningIn] = useState(false);
   const [loginError, setLoginError] = useState('');
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
+  const [exhibitions, setExhibitions] = useState<Exhibition[]>([]);
+  const [selectedExhibitionId, setSelectedExhibitionId] = useState<number | null>(null);
+  const selectedExhibitionIdRef = useRef<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [action, setAction] = useState<'ENTRY' | 'EXIT' | 'RESET' | null>(null);
   const [dashboardError, setDashboardError] = useState('');
   const [selectedTab, setSelectedTab] = useState<AppTab>('home');
   const [managementVisible, setManagementVisible] = useState(false);
@@ -90,7 +94,13 @@ function AppContent() {
   const [managementOwnersOnly, setManagementOwnersOnly] = useState(false);
   const [managementCreateOnMount, setManagementCreateOnMount] = useState(false);
 
-  const loadDashboard = useCallback(async (activeSession: Session, showSpinner = true) => {
+  selectedExhibitionIdRef.current = selectedExhibitionId;
+
+  const loadDashboard = useCallback(async (
+    activeSession: Session,
+    showSpinner = true,
+    exhibitionId: number | null = selectedExhibitionIdRef.current,
+  ) => {
     if (showSpinner) setLoading(true);
     setDashboardError('');
     try {
@@ -104,7 +114,8 @@ function AppContent() {
         return;
       }
       if (activeSession.role === 'superadmin') {
-        const result = await request<VenueAnalytics>('/api/v1/analytics/venue', activeSession.access_token);
+        const query = exhibitionId === null ? '' : `?exhibition_id=${exhibitionId}`;
+        const result = await request<VenueAnalytics>(`/api/v1/analytics/venue${query}`, activeSession.access_token);
         setDashboard({ kind: 'venue', value: result });
         return;
       }
@@ -127,6 +138,29 @@ function AppContent() {
       setRefreshing(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (!session || session.role !== 'superadmin') {
+      setExhibitions([]);
+      setSelectedExhibitionId(null);
+      return;
+    }
+
+    let active = true;
+    void request<Exhibition[]>('/api/v1/exhibitions/', session.access_token)
+      .then((result) => {
+        if (active) setExhibitions(result);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setDashboardError(error instanceof Error ? error.message : 'Unable to load exhibitions.');
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [session?.access_token, session?.role]);
 
   useEffect(() => {
     let active = true;
@@ -350,46 +384,18 @@ function AppContent() {
     setManagementVisible(true);
   };
 
+  const selectExhibition = (exhibitionId: number | null) => {
+    setSelectedExhibitionId(exhibitionId);
+    setDashboard(null);
+    if (session?.role === 'superadmin') {
+      void loadDashboard(session, true, exhibitionId);
+    }
+  };
+
   const refresh = async () => {
     if (!session) return;
     setRefreshing(true);
     await loadDashboard(session, false);
-  };
-
-  const sendManualEvent = async (eventType: 'ENTRY' | 'EXIT') => {
-    if (!session || dashboard?.kind !== 'shop') return;
-    setAction(eventType);
-    try {
-      await request(`/api/v1/ingest/shops/${dashboard.value.shop_id}/manual-event`, session.access_token, {
-        method: 'POST',
-        body: JSON.stringify({ event_type: eventType, count: 1 }),
-      });
-      await loadDashboard(session, false);
-    } catch (error) {
-      Alert.alert('Count not recorded', error instanceof Error ? error.message : 'Please try again.');
-    } finally {
-      setAction(null);
-    }
-  };
-
-  const resetOccupancy = async () => {
-    if (!session || dashboard?.kind !== 'shop') return;
-    Alert.alert('Reset occupancy?', 'This sets the current stall occupancy to zero.', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Reset',
-        style: 'destructive',
-        onPress: () => {
-          setAction('RESET');
-          void request(`/api/v1/shops/${dashboard.value.shop_id}/reset-occupancy`, session.access_token, {
-            method: 'POST',
-            body: JSON.stringify({ new_occupancy: 0, reason: 'Manual reset from mobile app' }),
-          }).then(() => loadDashboard(session, false)).catch((error: unknown) => {
-            Alert.alert('Reset failed', error instanceof Error ? error.message : 'Please try again.');
-          }).finally(() => setAction(null));
-        },
-      },
-    ]);
   };
 
   const today = useMemo(() => new Intl.DateTimeFormat(undefined, {
@@ -448,9 +454,12 @@ function AppContent() {
         ) : selectedTab === 'stalls' && !managementVisible ? (
           <StallsScreen
             session={session}
-            onManage={() => showManagement('shops')}
+            exhibitions={exhibitions}
+            selectedExhibitionId={selectedExhibitionId}
+            onSelectExhibition={selectExhibition}
+            onManage={() => showManagement(session.role === 'superadmin' ? 'exhibitions' : 'shops')}
             onManageOwners={() => showManagement('users', true)}
-            onAddStall={() => showManagement('shops', false, true)}
+            onAddStall={() => showManagement(session.role === 'superadmin' ? 'master-stalls' : 'shops', false, true)}
           />
         ) : selectedTab === 'gallery' ? (
           <GalleryScreen session={session} onBack={() => setSelectedTab('home')} />
@@ -505,6 +514,14 @@ function AppContent() {
               </View>
             </View>
 
+            {session.role === 'superadmin' ? (
+              <ExhibitionPicker
+                exhibitions={exhibitions}
+                selectedId={selectedExhibitionId}
+                onSelect={selectExhibition}
+              />
+            ) : null}
+
             <View style={styles.greeting}>
               <Text style={styles.dateText}>{today.toUpperCase()}</Text>
               <Text style={styles.title}>Good to see you, {session.full_name.split(' ')[0]}.</Text>
@@ -536,12 +553,7 @@ function AppContent() {
             ) : dashboard?.kind === 'venue' ? (
               <VenueDashboard analytics={dashboard.value} />
             ) : dashboard?.kind === 'shop' ? (
-              <ShopDashboard
-                analytics={dashboard.value}
-                action={action}
-                onManualEvent={sendManualEvent}
-                onReset={resetOccupancy}
-              />
+              <ShopDashboard analytics={dashboard.value} />
             ) : dashboard?.kind === 'unassigned' ? (
               <View style={styles.emptyCard}>
                 <Text style={styles.emptyTitle}>No stall assigned yet</Text>
@@ -586,11 +598,12 @@ function BottomTabBar({
 }) {
   const tabs: { id: AppTab; label: string; icon: string }[] = [
     { id: 'home', label: 'Home', icon: '⌂' },
-    ...(role === 'customer' ? [] : [
-      { id: 'stalls' as AppTab, label: role === 'superadmin' ? 'Stalls' : 'Stall', icon: '▦' },
+    ...(role === 'superadmin' ? [
+      { id: 'stalls' as AppTab, label: 'Stalls', icon: '▦' },
       { id: 'gallery' as AppTab, label: 'Gallery', icon: '▧' },
-      { id: 'activity' as AppTab, label: 'Activity', icon: '◷' },
-    ]),
+    ] : role === 'admin' ? [
+      { id: 'stalls' as AppTab, label: 'Stall', icon: '▦' },
+    ] : []),
     { id: 'profile', label: 'Profile', icon: '◉' },
   ];
 
@@ -705,7 +718,7 @@ function CustomerProfileCard({
           onPress={() => setCustomerSection('cards')}
           style={[styles.customerSectionTab, customerSection === 'cards' && styles.customerSectionTabActive]}
         >
-          <Text style={[styles.customerSectionTabIcon, customerSection === 'cards' && styles.customerSectionTabTextActive]}>▯</Text>
+          <Text style={[styles.customerSectionTabIcon, customerSection === 'cards' && styles.customerSectionTabTextActive]}></Text>
           <Text style={[styles.customerSectionTabText, customerSection === 'cards' && styles.customerSectionTabTextActive]}>
             Saved Brand Cards
           </Text>
@@ -719,7 +732,7 @@ function CustomerProfileCard({
           onPress={() => setCustomerSection('footfall')}
           style={[styles.customerSectionTab, customerSection === 'footfall' && styles.customerSectionTabActive]}
         >
-          <Text style={[styles.customerSectionTabIcon, customerSection === 'footfall' && styles.customerSectionTabTextActive]}>⌂</Text>
+          <Text style={[styles.customerSectionTabIcon, customerSection === 'footfall' && styles.customerSectionTabTextActive]}></Text>
           <Text style={[styles.customerSectionTabText, customerSection === 'footfall' && styles.customerSectionTabTextActive]}>
           Stall Footfall History
           </Text>
@@ -2262,17 +2275,7 @@ function VenueDashboard({ analytics }: { analytics: VenueAnalytics }) {
   );
 }
 
-function ShopDashboard({
-  analytics,
-  action,
-  onManualEvent,
-  onReset,
-}: {
-  analytics: ShopAnalytics;
-  action: 'ENTRY' | 'EXIT' | 'RESET' | null;
-  onManualEvent: (eventType: 'ENTRY' | 'EXIT') => void;
-  onReset: () => void;
-}) {
+function ShopDashboard({ analytics }: { analytics: ShopAnalytics }) {
   const occupancyPercent = analytics.max_capacity > 0
     ? Math.min(100, Math.max(0, analytics.capacity_percentage))
     : 0;
@@ -2324,27 +2327,6 @@ function ShopDashboard({
             </View>
           </View>
         )) : <Text style={styles.emptyInline}>No cameras registered for this stall.</Text>}
-      </View>
-
-      <View style={styles.sectionHeading}>
-        <Text style={styles.sectionTitle}>Quick count</Text>
-        <Text style={styles.sectionMeta}>MANUAL BACKUP</Text>
-      </View>
-      <View style={styles.quickCountCard}>
-        <Text style={styles.quickCountHint}>Record a visit if a camera misses someone.</Text>
-        <View style={styles.actionRow}>
-          <Pressable disabled={action !== null} onPress={() => onManualEvent('ENTRY')} style={[styles.countButton, styles.entryButton, action !== null && styles.actionDisabled]}>
-            <Text style={styles.countButtonSign}>＋</Text>
-            <Text style={styles.countButtonLabel}>{action === 'ENTRY' ? 'ADDING…' : 'ENTRY'}</Text>
-          </Pressable>
-          <Pressable disabled={action !== null} onPress={() => onManualEvent('EXIT')} style={[styles.countButton, styles.exitButton, action !== null && styles.actionDisabled]}>
-            <Text style={styles.countButtonSign}>－</Text>
-            <Text style={[styles.countButtonLabel, styles.exitButtonText]}>{action === 'EXIT' ? 'ADDING…' : 'EXIT'}</Text>
-          </Pressable>
-        </View>
-        <Pressable disabled={action !== null} onPress={onReset} style={styles.resetButton}>
-          <Text style={styles.resetText}>{action === 'RESET' ? 'Resetting occupancy…' : 'Reset occupancy to zero'}</Text>
-        </Pressable>
       </View>
 
       {analytics.peak_hour ? <Text style={styles.peakNote}>Peak traffic is usually around {analytics.peak_hour}.</Text> : null}
@@ -2516,18 +2498,6 @@ const styles = StyleSheet.create({
   statusDotOffline: { backgroundColor: colors.orange },
   statusText: { color: colors.green, fontSize: 9, fontWeight: '800' },
   statusOffline: { color: colors.orange },
-  quickCountCard: { backgroundColor: colors.white, borderWidth: 1, borderColor: colors.line, borderRadius: 15, padding: 15, marginBottom: 20 },
-  quickCountHint: { color: colors.muted, fontSize: 12, marginBottom: 13 },
-  actionRow: { flexDirection: 'row', gap: 10 },
-  countButton: { flex: 1, minHeight: 52, borderRadius: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 },
-  entryButton: { backgroundColor: colors.green },
-  exitButton: { backgroundColor: '#F3EFE8' },
-  countButtonSign: { fontSize: 19, color: colors.white, fontWeight: '500' },
-  countButtonLabel: { color: colors.white, fontSize: 11, letterSpacing: 1, fontWeight: '800' },
-  exitButtonText: { color: colors.ink },
-  actionDisabled: { opacity: 0.55 },
-  resetButton: { alignItems: 'center', paddingTop: 14, paddingBottom: 2 },
-  resetText: { color: colors.red, fontSize: 11, fontWeight: '600' },
   eventRow: { flexDirection: 'row', alignItems: 'center', minHeight: 62, gap: 11 },
   eventMark: { width: 31, height: 31, borderRadius: 10, backgroundColor: colors.mint, justifyContent: 'center', alignItems: 'center' },
   eventMarkExit: { backgroundColor: '#F6EEE5' },

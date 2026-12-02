@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "88883763264",
+    "project_id": "exhibition-82fe2",
+    "storage_bucket": "exhibition-82fe2.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:88883763264:android:e8618977a6683fbe5b27a5",
+        "android_client_info": {
+          "package_name": "com.exhibition.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBWO4vJMxCLyuatODXR8JxraNCCZTPsPzY"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -674,10 +674,12 @@ export default function ManagementScreen({
     <View key={shop.id} style={styles.card}>
       <Text style={styles.cardTitle}>{shop.name}</Text>
       <Text style={styles.muted}>{shop.stall_code} · {shop.floor_zone} · Capacity {shop.max_capacity}</Text>
-      <Text style={styles.muted}>Owners: {shop.owners.map((owner) => owner.full_name).join(', ') || 'None'}</Text>
+      <Text style={styles.muted}>Stall admins: {shop.owners.map((owner) => owner.full_name).join(', ') || 'None'}</Text>
       <View style={styles.actions}>
         <Action label="Edit" onPress={() => void openForm('shops', shop.id)} />
-        {isSuperadmin ? <Action label="Export CSV" onPress={() => void exportShop(shop)} /> : null}
+        {(isSuperadmin || (session.role === 'admin' && session.shop_id === shop.id))
+          ? <Action label="Export CSV" onPress={() => void exportShop(shop)} />
+          : null}
         {isSuperadmin ? <Action label="Provision cameras" onPress={() => provisionCameras(shop)} /> : null}
         {isSuperadmin ? <Action label="Delete" danger onPress={() => confirmDelete('shops', shop.id, shop.name)} /> : null}
       </View>
@@ -687,7 +689,9 @@ export default function ManagementScreen({
   const renderUser = (user: User) => (
     <View key={user.id} style={styles.card}>
       <Text style={styles.cardTitle}>{user.full_name}</Text>
-      <Text style={styles.muted}>{user.email} · {user.role} · {user.is_active ? 'Active' : 'Inactive'}</Text>
+      <Text style={styles.muted}>
+        {user.email} · {user.role === 'admin' ? 'Stall Admin' : user.role === 'superadmin' ? 'Superadmin' : 'Customer'} · {user.is_active ? 'Active' : 'Inactive'}
+      </Text>
       <Text style={styles.muted}>Stall: {shops.find((shop) => shop.id === user.shop_id)?.name ?? (user.shop_id ? `#${user.shop_id}` : 'None')}</Text>
       <View style={styles.actions}>
         <Action label="Edit" onPress={() => void openForm('users', user.id)} />
@@ -941,7 +945,7 @@ export default function ManagementScreen({
                     <>
                       <Text style={styles.fieldLabel}>Role</Text>
                       <View style={styles.actions}>
-                        <Action label="Stall owner" active={(fields.role ?? 'admin') === 'admin'} onPress={() => setField('role', 'admin')} />
+                        <Action label="Stall Admin" active={(fields.role ?? 'admin') === 'admin'} onPress={() => setField('role', 'admin')} />
                         <Action label="Superadmin" active={fields.role === 'superadmin'} onPress={() => setField('role', 'superadmin')} />
                       </View>
                     </>
@@ -989,6 +993,9 @@ export default function ManagementScreen({
                         {!shops.length ? <Text style={styles.helper}>No stalls available.</Text> : null}
                       </ScrollView>
                     </View>
+                  ) : null}
+                  {(ownersOnly || (fields.role ?? 'admin') === 'admin') ? (
+                    <Text style={styles.helper}>Stall admins can review traffic and occupancy for their assigned stall.</Text>
                   ) : null}
                   <Toggle label="Account active" value={activeUser} onChange={setActiveUser} />
                 </>

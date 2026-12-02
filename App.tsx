@@ -1,6 +1,10 @@
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CameraView, useCameraPermissions } from 'expo-camera';
+import Constants from 'expo-constants';
+import * as Device from 'expo-device';
+import * as Notifications from 'expo-notifications';
+import * as SecureStore from 'expo-secure-store';
 import {
   ActivityIndicator,
   Alert,
@@ -10,6 +14,7 @@ import {
   Platform,
   Pressable,
   RefreshControl,
+  Share,
   ScrollView,
   StyleSheet,
   Text,
@@ -26,6 +31,8 @@ import {
   apiAssetUrl,
   Exhibition,
   getApiUrl,
+  isStallOwnerRole,
+  MasterStall,
   readSession,
   request,
   Camera,
@@ -41,6 +48,10 @@ import GalleryImageScreen from './src/GalleryImageScreen';
 import ExhibitionPicker from './src/ExhibitionPicker';
 import StallsScreen from './src/StallsScreen';
 import CustomerWalletScreen from './src/CustomerWalletScreen';
+import SavedCustomerCardsScreen, { readSavedCustomers } from './src/SavedCustomerCardsScreen';
+import type { SavedCustomer } from './src/SavedCustomerCardsScreen';
+import HistoricalAnalyticsScreen from './src/HistoricalAnalyticsScreen';
+import OffersScreen from './src/OffersScreen';
 
 const colors = {
   ink: '#15221E',
@@ -57,11 +68,80 @@ const colors = {
 
 type DashboardData =
   | { kind: 'venue'; value: VenueAnalytics }
+  | { kind: 'brand'; value: BrandOverviewDashboardData }
   | { kind: 'shop'; value: ShopAnalytics }
   | { kind: 'customer'; value: unknown; visits: unknown[] }
   | { kind: 'unassigned'; shops: ShopWithDetails[] };
 
-type AppTab = 'home' | 'stalls' | 'gallery' | 'activity' | 'profile';
+type BrandOverviewRow = {
+  brandId: number | null;
+  name: string;
+  totalStalls: number | null;
+  totalCameras: number | null;
+  totalVisitors: number | null;
+  currentOccupancy: number | null;
+};
+
+type BrandOverviewDashboardData = {
+  totalStalls: number | null;
+  totalCameras: number | null;
+  totalVisitors: number | null;
+  currentOccupancy: number | null;
+  brands: BrandOverviewRow[];
+  brandOverviewError?: string | null;
+  savedCustomers?: SavedCustomer[];
+  savedCustomersError?: string | null;
+};
+
+type AppTab = 'home' | 'stalls' | 'historical' | 'savedCustomers' | 'offers' | 'gallery' | 'activity' | 'profile';
+
+const PUSH_TOKEN_KEY = 'exhibitvision.pushToken';
+
+Notifications.setNotificationHandler({
+  handleNotification: async () => ({
+    shouldPlaySound: true,
+    shouldSetBadge: true,
+    shouldShowBanner: true,
+    shouldShowList: true,
+  }),
+});
+
+async function registerForPushNotificationsAsync(accessToken: string): Promise<string> {
+  if (Platform.OS === 'web' || !Device.isDevice) {
+    throw new Error('Push notifications require a physical iOS or Android device.');
+  }
+
+  if (Platform.OS === 'android') {
+    await Notifications.setNotificationChannelAsync('default', {
+      name: 'Default',
+      importance: Notifications.AndroidImportance.MAX,
+      vibrationPattern: [0, 250, 250, 250],
+      lightColor: '#FFFFFF',
+    });
+  }
+
+  const currentPermission = await Notifications.getPermissionsAsync();
+  const permission = currentPermission.status === 'granted'
+    ? currentPermission
+    : await Notifications.requestPermissionsAsync();
+  if (permission.status !== 'granted') {
+    throw new Error('Notification permission was denied. Enable it in system settings to continue.');
+  }
+
+  const { data: token } = await Notifications.getDevicePushTokenAsync();
+  console.log('FCM TOKEN:', token);
+  await SecureStore.setItemAsync(PUSH_TOKEN_KEY, token);
+  await request('/api/v1/notifications/devices/register', accessToken, {
+    method: 'POST',
+    body: JSON.stringify({
+      token,
+      platform: Platform.OS,
+      device_name: Device.deviceName ?? 'Unknown device',
+      app_version: Constants.expoConfig?.version ?? 'unknown',
+    }),
+  });
+  return token;
+}
 
 export default function App() {
   return (
@@ -77,6 +157,9 @@ function AppContent() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
+  const [phone, setPhone] = useState('');
+  const [company, setCompany] = useState('');
+  const [designation, setDesignation] = useState('');
   const [profilePhotoUri, setProfilePhotoUri] = useState('');
   const [registrationVisible, setRegistrationVisible] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
@@ -95,6 +178,7 @@ function AppContent() {
   const [managementCreateOnMount, setManagementCreateOnMount] = useState(false);
 
   selectedExhibitionIdRef.current = selectedExhibitionId;
+  const accessToken = session?.access_token;
 
   const loadDashboard = useCallback(async (
     activeSession: Session,
@@ -113,6 +197,126 @@ function AppContent() {
         setDashboard({ kind: 'customer', value, visits });
         return;
       }
+      if (activeSession.role === 'brand_owner') {
+        const [overviewResult, rawSavedResult] = await Promise.allSettled([
+          request<unknown>('/api/v1/analytics/brand-overview', activeSession.access_token),
+          request<unknown>('/api/v1/master/saved-brand-customers', activeSession.access_token),
+        ]);
+
+        let brandOverview: BrandOverviewDashboardData = {
+          totalStalls: null,
+          totalCameras: null,
+          totalVisitors: null,
+          currentOccupancy: null,
+          brands: [],
+        };
+        if (overviewResult.status === 'fulfilled') {
+          try {
+            brandOverview = readBrandOverview(overviewResult.value);
+          } catch (overviewError) {
+            brandOverview.brandOverviewError = overviewError instanceof Error
+              ? overviewError.message
+              : 'Unable to parse brand overview.';
+          }
+        } else {
+          brandOverview.brandOverviewError = overviewResult.reason instanceof Error
+            ? overviewResult.reason.message
+            : 'Unable to load brand overview.';
+        }
+
+        const ownedBrandIds = new Set<number>(
+          brandOverview.brands
+            .map((brand) => brand.brandId)
+            .filter((id): id is number => id !== null),
+        );
+        if (activeSession.brand_id !== null && activeSession.brand_id !== undefined) {
+          ownedBrandIds.add(activeSession.brand_id);
+        }
+        const ownedBrandNames = new Set<string>(
+          brandOverview.brands
+            .map((brand) => brand.name.trim().toLowerCase())
+            .filter(Boolean),
+        );
+
+        let savedCustomers: SavedCustomer[] = [];
+        let savedCustomersError: string | null = null;
+        if (rawSavedResult.status === 'fulfilled') {
+          try {
+            const parsed = readSavedCustomers(rawSavedResult.value);
+            if (ownedBrandIds.size > 0 || ownedBrandNames.size > 0) {
+              savedCustomers = parsed.filter((customer) => {
+                if (customer.brandId !== null) return ownedBrandIds.has(customer.brandId);
+                if (customer.brandName) return ownedBrandNames.has(customer.brandName.trim().toLowerCase());
+                return true;
+              });
+            } else {
+              savedCustomers = parsed;
+            }
+          } catch (parseError) {
+            savedCustomersError = parseError instanceof Error
+              ? parseError.message
+              : 'Unable to parse saved customer cards.';
+          }
+        } else {
+          const fallbackBrandIds = [...ownedBrandIds];
+          if (fallbackBrandIds.length > 0) {
+            const perBrandResponses = await Promise.allSettled(
+              fallbackBrandIds.map((brandId) =>
+                request<unknown>(
+                  `/api/v1/master/saved-brand-customers?brand_id=${brandId}`,
+                  activeSession.access_token,
+                ),
+              ),
+            );
+            const merged: SavedCustomer[] = [];
+            const seen = new Set<string>();
+            for (const res of perBrandResponses) {
+              if (res.status === 'fulfilled') {
+                for (const item of readSavedCustomers(res.value)) {
+                  const key = `${item.id}-${item.brandId ?? item.brandName ?? ''}-${item.savedAt ?? ''}`;
+                  if (!seen.has(key)) {
+                    seen.add(key);
+                    merged.push(item);
+                  }
+                }
+              }
+            }
+            if (perBrandResponses.some((res) => res.status === 'fulfilled')) {
+              savedCustomers = merged;
+            } else {
+              savedCustomersError = rawSavedResult.reason instanceof Error
+                ? rawSavedResult.reason.message
+                : 'Unable to load saved customer cards.';
+            }
+          } else if (activeSession.shop_id !== null && activeSession.shop_id !== undefined) {
+            try {
+              const stallResponse = await request<unknown>(
+                `/api/v1/master/saved-brand-customers?stall_id=${activeSession.shop_id}`,
+                activeSession.access_token,
+              );
+              savedCustomers = readSavedCustomers(stallResponse);
+            } catch (stallError) {
+              savedCustomersError = stallError instanceof Error
+                ? stallError.message
+                : 'Unable to load saved customer cards.';
+            }
+          } else {
+            savedCustomersError = rawSavedResult.reason instanceof Error
+              ? rawSavedResult.reason.message
+              : 'Unable to load saved customer cards.';
+          }
+        }
+
+        setDashboard({
+          kind: 'brand',
+          value: {
+            ...brandOverview,
+            savedCustomers,
+            savedCustomersError,
+          },
+        });
+        return;
+      }
       if (activeSession.role === 'superadmin') {
         const query = exhibitionId === null ? '' : `?exhibition_id=${exhibitionId}`;
         const result = await request<VenueAnalytics>(`/api/v1/analytics/venue${query}`, activeSession.access_token);
@@ -120,17 +324,47 @@ function AppContent() {
         return;
       }
 
-      const shops = await request<ShopWithDetails[]>('/api/v1/shops', activeSession.access_token);
-      const assignedShopId = activeSession.shop_id ?? shops[0]?.id;
+      let shops: ShopWithDetails[] = [];
+      try {
+        shops = await request<ShopWithDetails[]>('/api/v1/shops', activeSession.access_token);
+      } catch {
+        shops = [];
+      }
+
+      let assignedShopId = activeSession.shop_id ?? shops[0]?.id;
+
+      if (!assignedShopId) {
+        // Fallback: check master stalls if no shop found
+        try {
+          const masterStalls = await request<MasterStall[]>('/api/v1/master/stalls', activeSession.access_token);
+          const matchedStall = (activeSession.brand_id
+            ? masterStalls.find((s) => s.current_brand_id === activeSession.brand_id)
+            : null) ?? (activeSession.shop_id ? masterStalls.find((s) => s.id === activeSession.shop_id) : null) ?? masterStalls[0];
+          if (matchedStall) {
+            assignedShopId = matchedStall.id;
+          }
+        } catch {
+          // ignore
+        }
+      }
+
       if (assignedShopId === undefined) {
         setDashboard({ kind: 'unassigned', shops });
         return;
       }
-      const result = await request<ShopAnalytics>(
-        `/api/v1/analytics/shop/${assignedShopId}`,
-        activeSession.access_token,
-      );
-      setDashboard({ kind: 'shop', value: result });
+      try {
+        const result = await request<ShopAnalytics>(
+          `/api/v1/analytics/shops/${assignedShopId}`,
+          activeSession.access_token,
+        );
+        setDashboard({ kind: 'shop', value: result });
+      } catch {
+        const result = await request<ShopAnalytics>(
+          `/api/v1/analytics/shop/${assignedShopId}`,
+          activeSession.access_token,
+        );
+        setDashboard({ kind: 'shop', value: result });
+      }
     } catch (error) {
       setDashboardError(error instanceof Error ? error.message : 'Unable to load analytics.');
     } finally {
@@ -140,14 +374,17 @@ function AppContent() {
   }, []);
 
   useEffect(() => {
-    if (!session || session.role !== 'superadmin') {
+    if (!session || (session.role !== 'superadmin' && session.role !== 'customer')) {
       setExhibitions([]);
       setSelectedExhibitionId(null);
       return;
     }
 
     let active = true;
-    void request<Exhibition[]>('/api/v1/exhibitions/', session.access_token)
+    const exhibitionPath = session.role === 'customer'
+      ? '/api/v1/exhibitions/?status=ACTIVE&is_active=true'
+      : '/api/v1/exhibitions/';
+    void request<Exhibition[]>(exhibitionPath, session.access_token)
       .then((result) => {
         if (active) setExhibitions(result);
       })
@@ -173,6 +410,7 @@ function AppContent() {
           full_name: string;
           role: Session['role'];
           shop_id: number | null;
+          brand_id?: number | null;
         };
         try {
           profile = await request('/api/v1/auth/me', saved.access_token);
@@ -201,6 +439,24 @@ function AppContent() {
       active = false;
     };
   }, [loadDashboard]);
+
+  useEffect(() => {
+    if (!accessToken || Platform.OS === 'web' || !Device.isDevice) return;
+
+    let active = true;
+    void registerForPushNotificationsAsync(accessToken).catch((error: unknown) => {
+      if (active) {
+        console.warn(
+          '[ExhibitVision:notifications] Device registration failed',
+          error instanceof Error ? error.message : error,
+        );
+      }
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [accessToken]);
 
   useEffect(() => {
     if (!session) return;
@@ -274,6 +530,9 @@ function AppContent() {
         form.append('full_name', fullName.trim());
         form.append('email', email.trim());
         form.append('password', password);
+        if (phone.trim()) form.append('phone', phone.trim());
+        if (company.trim()) form.append('company', company.trim());
+        if (designation.trim()) form.append('designation', designation.trim());
         form.append('profile_photo', photoBlob, 'profile.jpg');
         result = await request<Session>('/api/v1/customers/register', undefined, {
           method: 'POST',
@@ -290,6 +549,9 @@ function AppContent() {
             full_name: fullName.trim(),
             email: email.trim(),
             password,
+            ...(phone.trim() ? { phone: phone.trim() } : {}),
+            ...(company.trim() ? { company: company.trim() } : {}),
+            ...(designation.trim() ? { designation: designation.trim() } : {}),
           },
         });
         const response = await upload.uploadAsync();
@@ -317,6 +579,9 @@ function AppContent() {
       setRegistrationVisible(false);
       setPassword('');
       setFullName('');
+      setPhone('');
+      setCompany('');
+      setDesignation('');
       setProfilePhotoUri('');
       await loadDashboard(result);
     } catch (error) {
@@ -327,6 +592,23 @@ function AppContent() {
   };
 
   const signOut = async () => {
+    if (session) {
+      try {
+        const pushToken = await SecureStore.getItemAsync(PUSH_TOKEN_KEY);
+        if (pushToken) {
+          await request('/api/v1/notifications/devices/unregister', session.access_token, {
+            method: 'POST',
+            body: JSON.stringify({ token: pushToken }),
+          });
+          await SecureStore.deleteItemAsync(PUSH_TOKEN_KEY);
+        }
+      } catch (unregisterError) {
+        Alert.alert(
+          'Push notifications',
+          `Could not unregister this device before signing out. ${unregisterError instanceof Error ? unregisterError.message : 'Please try again later.'}`,
+        );
+      }
+    }
     await clearSession();
     setSession(null);
     setDashboard(null);
@@ -335,6 +617,9 @@ function AppContent() {
     setManagementVisible(false);
     setRegistrationVisible(false);
     setFullName('');
+    setPhone('');
+    setCompany('');
+    setDesignation('');
     setProfilePhotoUri('');
   };
 
@@ -398,6 +683,16 @@ function AppContent() {
     await loadDashboard(session, false);
   };
 
+  const exportShopTraffic = async (shopId: number, stallCode: string) => {
+    if (!session) return;
+    try {
+      const csv = await request<string>(`/api/v1/analytics/shops/${shopId}/export`, session.access_token);
+      await Share.share({ title: `${stallCode} traffic export`, message: csv });
+    } catch (error) {
+      Alert.alert('Could not export traffic', error instanceof Error ? error.message : 'Please try again.');
+    }
+  };
+
   const today = useMemo(() => new Intl.DateTimeFormat(undefined, {
     weekday: 'long',
     month: 'long',
@@ -414,18 +709,19 @@ function AppContent() {
         email={email}
         password={password}
         fullName={fullName}
+        phone={phone}
+        company={company}
+        designation={designation}
         profilePhotoUri={profilePhotoUri}
         registrationVisible={registrationVisible}
         error={loginError}
         loading={signingIn}
-        onAccountSelect={(role) => {
-          setEmail(role === 'superadmin' ? 'superadmin@exhibit.com' : 'owner@exhibit.com');
-          setPassword('');
-          setLoginError('');
-        }}
         onEmailChange={setEmail}
         onPasswordChange={setPassword}
         onFullNameChange={setFullName}
+        onPhoneChange={setPhone}
+        onCompanyChange={setCompany}
+        onDesignationChange={setDesignation}
         onProfilePhotoChange={setProfilePhotoUri}
         onRegistrationVisibleChange={setRegistrationVisible}
         onSubmit={signIn}
@@ -438,7 +734,21 @@ function AppContent() {
     <SafeAreaView style={styles.safeArea}>
       <StatusBar style="dark" />
       <View style={styles.tabContent}>
-        {selectedTab === 'profile' ? (
+        {selectedTab === 'offers' && (
+          session.role === 'customer' || session.role === 'superadmin' || isStallOwnerRole(session.role)
+        ) ? (
+          <OffersScreen session={session} />
+        ) : selectedTab === 'historical' && (
+          (session.role === 'superadmin' && Platform.OS === 'web')
+          || session.role === 'admin'
+          || isStallOwnerRole(session.role)
+        ) ? (
+          <HistoricalAnalyticsScreen session={session} />
+        ) : selectedTab === 'savedCustomers' && Platform.OS === 'web' && (
+          session.role === 'superadmin' || isStallOwnerRole(session.role)
+        ) ? (
+          <SavedCustomerCardsScreen session={session} />
+        ) : selectedTab === 'profile' ? (
           <ProfileScreen
             session={session}
             onLogout={() => void signOut()}
@@ -530,6 +840,8 @@ function AppContent() {
                   ? 'Your exhibition pass and visit history.'
                   : session.role === 'superadmin'
                     ? 'Your venue at a glance.'
+                    : session.role === 'brand_owner'
+                      ? "Your brand's stall count and live footfall."
                     : 'Here is what is happening at your stall.'}
               </Text>
             </View>
@@ -551,9 +863,28 @@ function AppContent() {
             {loading && !dashboard ? (
               <View style={styles.loadingPanel}><ActivityIndicator color={colors.green} /><Text style={styles.muted}>Loading your analytics…</Text></View>
             ) : dashboard?.kind === 'venue' ? (
-              <VenueDashboard analytics={dashboard.value} />
+              <VenueDashboard
+                analytics={dashboard.value}
+                onAddStall={() => showManagement('master-stalls', false, true)}
+              />
+            ) : dashboard?.kind === 'brand' ? (
+              <BrandOverviewDashboard overview={dashboard.value} />
             ) : dashboard?.kind === 'shop' ? (
-              <ShopDashboard analytics={dashboard.value} />
+              <ShopDashboard
+                analytics={dashboard.value}
+                onExport={() => exportShopTraffic(dashboard.value.shop_id, dashboard.value.stall_code)}
+                onProvisionCameras={async (shopId: number) => {
+                  try {
+                    await request(`/api/v1/shops/${shopId}/provision-default-cameras`, session.access_token, {
+                      method: 'POST',
+                    });
+                    Alert.alert('Cameras Provisioned', 'Default Entry and Exit cameras have been configured.');
+                    await loadDashboard(session, false);
+                  } catch (err) {
+                    Alert.alert('Provisioning Failed', err instanceof Error ? err.message : 'Could not provision cameras.');
+                  }
+                }}
+              />
             ) : dashboard?.kind === 'unassigned' ? (
               <View style={styles.emptyCard}>
                 <Text style={styles.emptyTitle}>No stall assigned yet</Text>
@@ -563,10 +894,20 @@ function AppContent() {
               <CustomerProfileCard
                 profile={dashboard.value}
                 visits={dashboard.visits}
+                exhibitions={exhibitions}
                 accessToken={session.access_token}
                 fallbackPhoto={session.profile_photo}
                 refreshing={refreshing}
                 onRefresh={() => void refresh()}
+                onEditProfile={() => setSelectedTab('profile')}
+                onSelectExhibition={async (exhibitionId) => {
+                  await request<unknown>(
+                    `/api/v1/customers/me/select-exhibition/${exhibitionId}`,
+                    session.access_token,
+                    { method: 'POST' },
+                  );
+                  await loadDashboard(session, false);
+                }}
                 onDeleteAccount={deleteCustomerAccount}
               />
             ) : null}
@@ -596,13 +937,26 @@ function BottomTabBar({
   role: Session['role'];
   onSelect: (tab: AppTab) => void;
 }) {
+  const isOwner = isStallOwnerRole(role) || (role !== 'superadmin' && role !== 'customer');
   const tabs: { id: AppTab; label: string; icon: string }[] = [
     { id: 'home', label: 'Home', icon: '⌂' },
     ...(role === 'superadmin' ? [
       { id: 'stalls' as AppTab, label: 'Stalls', icon: '▦' },
+      { id: 'offers' as AppTab, label: 'Offers', icon: '％' },
       { id: 'gallery' as AppTab, label: 'Gallery', icon: '▧' },
-    ] : role === 'admin' ? [
+      ...(Platform.OS === 'web' ? [
+        { id: 'historical' as AppTab, label: 'Historical', icon: '▥' },
+        { id: 'savedCustomers' as AppTab, label: 'Saved Cards', icon: '▤' },
+      ] : []),
+    ] : isOwner ? [
       { id: 'stalls' as AppTab, label: 'Stall', icon: '▦' },
+      { id: 'offers' as AppTab, label: 'Offers', icon: '％' },
+      { id: 'historical' as AppTab, label: 'Historical', icon: '▥' },
+      ...(Platform.OS === 'web' ? [
+        { id: 'savedCustomers' as AppTab, label: 'Saved Cards', icon: '▤' },
+      ] : []),
+    ] : role === 'customer' ? [
+      { id: 'offers' as AppTab, label: 'My Offers', icon: '🎁' },
     ] : []),
     { id: 'profile', label: 'Profile', icon: '◉' },
   ];
@@ -631,18 +985,24 @@ function BottomTabBar({
 function CustomerProfileCard({
   profile,
   visits,
+  exhibitions,
   accessToken,
   fallbackPhoto,
   refreshing,
   onRefresh,
+  onEditProfile,
+  onSelectExhibition,
   onDeleteAccount,
 }: {
   profile: unknown;
   visits: unknown[];
+  exhibitions: Exhibition[];
   accessToken: string;
   fallbackPhoto?: string | null;
   refreshing: boolean;
   onRefresh: () => void;
+  onEditProfile: () => void;
+  onSelectExhibition: (exhibitionId: number) => Promise<void>;
   onDeleteAccount: () => void;
 }) {
   const data = isRecord(profile) ? profile : {};
@@ -664,9 +1024,37 @@ function CustomerProfileCard({
   const totalCheckIns = getFirstNumber(data, ['total_check_ins', 'total_checkins', 'total_check_in_count', 'check_in_count', 'total_visits'])
     ?? visitRows.reduce((total, visit) => total + visit.checkInCount, 0);
   const registeredAt = formatCustomerTime(getFirstString(data, ['registered_at', 'registration_date', 'created_at']));
-  const [customerSection, setCustomerSection] = useState<'cards' | 'footfall'>('footfall');
+  const [customerSection, setCustomerSection] = useState<'cards' | 'footfall' | 'exhibitions'>('exhibitions');
   const [savedCardCount, setSavedCardCount] = useState(0);
+  const [selectedExhibitionId, setSelectedExhibitionId] = useState<number | null>(
+    getFirstNumber(data, ['selected_exhibition_id', 'exhibition_id']),
+  );
+  const [selectingExhibitionId, setSelectingExhibitionId] = useState<number | null>(null);
+  const [exhibitionSelectionError, setExhibitionSelectionError] = useState('');
+  const [exhibitionSelectionMessage, setExhibitionSelectionMessage] = useState('');
+  const activeExhibitions = useMemo(
+    () => exhibitions.filter((exhibition) => exhibition.is_active && exhibition.status === 'ACTIVE'),
+    [exhibitions],
+  );
+  const selectedExhibition = activeExhibitions.find((exhibition) => exhibition.id === selectedExhibitionId) ?? null;
   const handleSavedCardCountChange = useCallback((count: number) => setSavedCardCount(count), []);
+  const selectExhibition = async (exhibition: Exhibition) => {
+    if (selectingExhibitionId !== null) return;
+    setSelectingExhibitionId(exhibition.id);
+    setExhibitionSelectionError('');
+    setExhibitionSelectionMessage('');
+    try {
+      await onSelectExhibition(exhibition.id);
+      setSelectedExhibitionId(exhibition.id);
+      setExhibitionSelectionMessage(`${exhibition.name} selected. Your exhibition check-in has started.`);
+    } catch (selectionError) {
+      setExhibitionSelectionError(
+        selectionError instanceof Error ? selectionError.message : 'Could not select this exhibition.',
+      );
+    } finally {
+      setSelectingExhibitionId(null);
+    }
+  };
 
   return (
     <View style={styles.customerDashboard}>
@@ -691,13 +1079,21 @@ function CustomerProfileCard({
               </Text>
             </View>
             {email ? <Text style={styles.customerEmail}>{email}</Text> : null}
-            <Text style={styles.customerBiometrics}>
-              {verified
-                ? 'Biometrics active · ArcFace + AdaFace + FaceNet + MagFace'
-                : 'Biometric verification pending'}
-            </Text>
+            {verified ? (
+              <Text style={styles.customerBiometrics}>
+                Biometrics active · ArcFace + AdaFace + FaceNet + MagFace
+              </Text>
+            ) : null}
             {registeredAt ? <Text style={styles.customerRegistered}>Registered: {registeredAt}</Text> : null}
           </View>
+        </View>
+        <View style={styles.customerProfileActions}>
+          <Pressable accessibilityRole="button" onPress={onEditProfile} style={styles.customerEditProfileButton}>
+            <Text style={styles.customerEditProfileText}>✎  Edit Profile</Text>
+          </Pressable>
+          <Pressable accessibilityRole="button" onPress={onDeleteAccount} style={styles.customerDeleteAccountButton}>
+            <Text style={styles.customerDeleteAccountText}>▤  Delete Account</Text>
+          </Pressable>
         </View>
         <View style={styles.customerStatsRow}>
           <View style={styles.customerStatCard}>
@@ -709,38 +1105,138 @@ function CustomerProfileCard({
             <Text style={[styles.customerStatValue, styles.customerCheckInValue]}>{totalCheckIns}</Text>
           </View>
         </View>
+        {selectedExhibition ? (
+          <>
+            <View style={styles.customerCheckedInBanner}>
+              <Text style={styles.customerCheckedInText}>
+                ✓  Checked into {selectedExhibition.name}. Your visitor pass and AI camera stall tracking are active.
+              </Text>
+            </View>
+            <View style={styles.customerSelectedPass}>
+              <View style={styles.customerSelectedPassInfo}>
+                <View style={styles.customerSelectedPassMeta}>
+                  <Text style={styles.customerSelectedPassBadge}>✓  SELECTED EXHIBITION PASS</Text>
+                  <Text style={styles.customerSelectedPassCode}>Code: {selectedExhibition.exhibition_id}</Text>
+                </View>
+                <Text style={styles.customerSelectedPassName}>{selectedExhibition.name}</Text>
+                <Text style={styles.customerSelectedPassDates}>
+                  ▦  {formatExhibitionDate(selectedExhibition.start_date)} - {formatExhibitionDate(selectedExhibition.end_date)}
+                </Text>
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setCustomerSection('exhibitions')}
+                style={styles.customerBrowseExhibitionsButton}
+              >
+                <Text style={styles.customerBrowseExhibitionsText}>▤  Browse / Select Exhibition</Text>
+              </Pressable>
+            </View>
+          </>
+        ) : null}
       </View>
 
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.customerSectionTabs}>
-        <Pressable
-          accessibilityRole="tab"
-          accessibilityState={{ selected: customerSection === 'cards' }}
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.customerSectionTabs}
+      >
+        <CustomerDashboardTab
+          icon="▤"
+          label="My Saved Brand Cards"
+          count={savedCardCount}
+          selected={customerSection === 'cards'}
           onPress={() => setCustomerSection('cards')}
-          style={[styles.customerSectionTab, customerSection === 'cards' && styles.customerSectionTabActive]}
-        >
-          <Text style={[styles.customerSectionTabIcon, customerSection === 'cards' && styles.customerSectionTabTextActive]}></Text>
-          <Text style={[styles.customerSectionTabText, customerSection === 'cards' && styles.customerSectionTabTextActive]}>
-            Saved Brand Cards
-          </Text>
-          <Text style={[styles.customerSectionTabCount, customerSection === 'cards' && styles.customerSectionTabCountActive]}>
-            {savedCardCount}
-          </Text>
-        </Pressable>
-        <Pressable
-          accessibilityRole="tab"
-          accessibilityState={{ selected: customerSection === 'footfall' }}
+        />
+        <CustomerDashboardTab
+          icon="▦"
+          label="My Stall Footfall History"
+          count={visitRows.length}
+          selected={customerSection === 'footfall'}
           onPress={() => setCustomerSection('footfall')}
-          style={[styles.customerSectionTab, customerSection === 'footfall' && styles.customerSectionTabActive]}
-        >
-          <Text style={[styles.customerSectionTabIcon, customerSection === 'footfall' && styles.customerSectionTabTextActive]}></Text>
-          <Text style={[styles.customerSectionTabText, customerSection === 'footfall' && styles.customerSectionTabTextActive]}>
-          Stall Footfall History
-          </Text>
-          <Text style={[styles.customerSectionTabCount, customerSection === 'footfall' && styles.customerSectionTabCountActive]}>
-            {totalCheckIns}
-          </Text>
-        </Pressable>
+        />
+        <CustomerDashboardTab
+          icon="▣"
+          label="Available Exhibitions"
+          count={activeExhibitions.length}
+          selected={customerSection === 'exhibitions'}
+          onPress={() => setCustomerSection('exhibitions')}
+        />
       </ScrollView>
+
+      <View style={customerSection === 'exhibitions' ? undefined : styles.customerSectionHidden}>
+        <View style={styles.customerExhibitionPanel}>
+          <View style={styles.customerExhibitionHeader}>
+            <View style={styles.customerExhibitionHeadingCopy}>
+              <Text style={styles.customerExhibitionTitle}>Available Exhibitions &amp; Expos</Text>
+              <Text style={styles.customerExhibitionSubtitle}>
+                Choose an exhibition to activate your pass, trigger check-in, and scope your visit footfall history.
+              </Text>
+            </View>
+            <View style={styles.customerAvailableBadge}>
+              <Text style={styles.customerAvailableBadgeText}>{activeExhibitions.length} Available</Text>
+            </View>
+          </View>
+          {exhibitionSelectionError ? (
+            <Text style={styles.customerExhibitionError}>{exhibitionSelectionError}</Text>
+          ) : null}
+          {exhibitionSelectionMessage ? (
+            <Text style={styles.customerExhibitionSuccess}>{exhibitionSelectionMessage}</Text>
+          ) : null}
+          {activeExhibitions.length ? activeExhibitions.map((exhibition) => {
+            const selected = selectedExhibitionId === exhibition.id;
+            const selecting = selectingExhibitionId === exhibition.id;
+            return (
+              <View
+                key={exhibition.id}
+                style={[styles.customerExhibitionCard, selected && styles.customerExhibitionCardSelected]}
+              >
+                <View style={styles.customerExhibitionMetaRow}>
+                  <Text style={styles.customerExhibitionCode}>{exhibition.exhibition_id}</Text>
+                  <View style={[styles.customerExhibitionStatus, selected && styles.customerExhibitionStatusSelected]}>
+                    <Text style={[styles.customerExhibitionStatusText, selected && styles.customerExhibitionStatusTextSelected]}>
+                      {selected ? '✓  Active Pass' : 'ACTIVE'}
+                    </Text>
+                  </View>
+                </View>
+                <Text style={styles.customerExhibitionName}>{exhibition.name}</Text>
+                {exhibition.venue_name ? (
+                  <Text style={styles.customerExhibitionVenue}>{exhibition.venue_name}</Text>
+                ) : null}
+                <View style={styles.customerExhibitionDateRow}>
+                  <Text style={styles.customerExhibitionCalendar}>▦</Text>
+                  <Text style={styles.customerExhibitionDates}>
+                    {formatExhibitionDate(exhibition.start_date)} - {formatExhibitionDate(exhibition.end_date)}
+                  </Text>
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ selected, disabled: selected || selectingExhibitionId !== null }}
+                  disabled={selected || selectingExhibitionId !== null}
+                  onPress={() => void selectExhibition(exhibition)}
+                  style={[
+                    styles.customerExhibitionButton,
+                    selected && styles.customerExhibitionButtonSelected,
+                    selecting && styles.customerExhibitionButtonLoading,
+                  ]}
+                >
+                  {selecting
+                    ? <ActivityIndicator size="small" color={colors.white} />
+                    : <Text style={[
+                        styles.customerExhibitionButtonText,
+                        selected && styles.customerExhibitionButtonTextSelected,
+                      ]}>
+                        {selected ? '✓  Pass Checked In & Active' : '▤  Select & Trigger Check-In'}
+                      </Text>}
+                </Pressable>
+              </View>
+            );
+          }) : (
+            <View style={styles.customerNoExhibitions}>
+              <Text style={styles.customerNoExhibitionsText}>No active exhibitions are available to join right now.</Text>
+            </View>
+          )}
+        </View>
+      </View>
 
       <View style={customerSection === 'footfall' ? undefined : styles.customerSectionHidden}>
       <View style={styles.customerActivityCard}>
@@ -760,14 +1256,6 @@ function CustomerProfileCard({
               {refreshing
                 ? <ActivityIndicator size="small" color={colors.green} />
                 : <Text style={styles.customerRefreshText}>Refresh</Text>}
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Delete customer account"
-              onPress={onDeleteAccount}
-              style={styles.customerDeleteButton}
-            >
-              <Text style={styles.customerDeleteText}>Delete account</Text>
             </Pressable>
           </View>
         </View>
@@ -843,6 +1331,49 @@ function CustomerProfileCard({
   );
 }
 
+function CustomerDashboardTab({
+  icon,
+  label,
+  count,
+  selected,
+  onPress,
+}: {
+  icon: string;
+  label: string;
+  count: number;
+  selected: boolean;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="tab"
+      accessibilityState={{ selected }}
+      onPress={onPress}
+      style={[
+        styles.customerSectionTab,
+        selected && styles.customerSectionTabActive,
+      ]}
+    >
+      <Text style={[
+        styles.customerSectionTabIcon,
+        selected && styles.customerSectionTabTextActive,
+      ]}>{icon}</Text>
+      <Text style={[
+        styles.customerSectionTabText,
+        selected && styles.customerSectionTabTextActive,
+      ]}>
+        {label}
+      </Text>
+      <Text style={[
+        styles.customerSectionTabCount,
+        selected && styles.customerSectionTabCountActive,
+      ]}>
+        {count}
+      </Text>
+    </Pressable>
+  );
+}
+
 type CustomerVisitRow = {
   key: string;
   stall: string;
@@ -877,6 +1408,75 @@ function getFirstNumber(record: Record<string, unknown>, keys: string[]): number
     if (typeof value === 'string' && value.trim() && Number.isFinite(Number(value))) return Number(value);
   }
   return null;
+}
+
+function readBrandOverview(value: unknown): BrandOverviewDashboardData {
+  const sources: Record<string, unknown>[] = [];
+  let rows: unknown[] = [];
+  let current: unknown = value;
+  for (let depth = 0; depth < 4; depth += 1) {
+    if (Array.isArray(current)) {
+      rows = current;
+      break;
+    }
+    if (!isRecord(current)) break;
+    const record = current;
+    sources.push(record);
+
+    const rowList = ['brands', 'brand_overview', 'brand_metrics', 'items', 'results']
+      .map((key) => record[key])
+      .find(Array.isArray);
+    if (Array.isArray(rowList)) {
+      rows = rowList;
+      break;
+    }
+    current = ['data', 'result', 'overview', 'summary']
+      .map((key) => record[key])
+      .find((item) => isRecord(item) || Array.isArray(item));
+    if (current === undefined) break;
+  }
+
+  if (rows.length === 0) {
+    const directRecord = [...sources].reverse().find((record) =>
+      getFirstString(record, ['brand_name', 'name', 'brand']) !== null
+      || getFirstNumber(record, ['total_stalls', 'stall_count', 'total_cameras', 'total_visitors']) !== null);
+    if (directRecord) rows = [directRecord];
+  }
+
+  const brands = rows.filter(isRecord).map((record, index) => {
+    const nestedBrand = isRecord(record.brand) ? record.brand : {};
+    const stallDetails = ['stalls', 'shops', 'stall_details', 'stall_list']
+      .map((key) => record[key])
+      .find(Array.isArray);
+    return {
+      brandId: getFirstNumber(record, ['brand_id', 'id']) ?? getFirstNumber(nestedBrand, ['id', 'brand_id']),
+      name: getFirstString(record, ['brand_name', 'name', 'brand'])
+        ?? getFirstString(nestedBrand, ['name', 'brand_name'])
+        ?? `Brand ${index + 1}`,
+      totalStalls: getFirstNumber(record, ['total_stalls', 'stall_count', 'number_of_stalls'])
+        ?? (Array.isArray(stallDetails) ? stallDetails.length : null),
+      totalCameras: getFirstNumber(record, ['total_cameras', 'camera_count']),
+      totalVisitors: getFirstNumber(record, ['total_visitors', 'unique_visitors', 'visitor_count']),
+      currentOccupancy: getFirstNumber(record, ['current_occupancy', 'live_occupancy', 'total_occupancy']),
+    };
+  });
+  const sumRows = (key: keyof Omit<BrandOverviewRow, 'name' | 'brandId'>): number | null => {
+    const values = brands.map((brand) => brand[key]).filter((item): item is number => item !== null);
+    return values.length ? values.reduce((total, item) => total + item, 0) : null;
+  };
+  const totalStalls = sources.map((record) => getFirstNumber(record, ['total_stalls', 'total_shops']))
+    .find((item): item is number => item !== null) ?? sumRows('totalStalls');
+  const totalCameras = sources.map((record) => getFirstNumber(record, ['total_cameras']))
+    .find((item): item is number => item !== null) ?? sumRows('totalCameras');
+  const totalVisitors = sources.map((record) => getFirstNumber(record, ['total_visitors', 'unique_visitors']))
+    .find((item): item is number => item !== null) ?? sumRows('totalVisitors');
+  const currentOccupancy = sources.map((record) => getFirstNumber(record, ['current_occupancy', 'live_occupancy']))
+    .find((item): item is number => item !== null) ?? sumRows('currentOccupancy');
+
+  if (totalStalls === null && brands.length === 0) {
+    throw new Error('The brand overview response did not contain stall or brand data.');
+  }
+  return { totalStalls, totalCameras, totalVisitors, currentOccupancy, brands };
 }
 
 function readCustomerVisits(response: unknown, depth = 0): unknown[] {
@@ -1054,6 +1654,13 @@ function formatCustomerTime(value: string | null): string {
       timeZone: 'Asia/Kolkata',
       timeZoneName: 'short',
     }).format(date);
+}
+
+function formatExhibitionDate(value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? value
+    : new Intl.DateTimeFormat(undefined, { day: '2-digit', month: 'short', year: 'numeric' }).format(date);
 }
 
 function RecentActivityScreen({
@@ -1260,14 +1867,19 @@ function LoginScreen(props: {
   email: string;
   password: string;
   fullName: string;
+  phone: string;
+  company: string;
+  designation: string;
   profilePhotoUri: string;
   registrationVisible: boolean;
   error: string;
   loading: boolean;
-  onAccountSelect: (role: 'superadmin' | 'admin') => void;
   onEmailChange: (value: string) => void;
   onPasswordChange: (value: string) => void;
   onFullNameChange: (value: string) => void;
+  onPhoneChange: (value: string) => void;
+  onCompanyChange: (value: string) => void;
+  onDesignationChange: (value: string) => void;
   onProfilePhotoChange: (value: string) => void;
   onRegistrationVisibleChange: (visible: boolean) => void;
   onSubmit: () => void;
@@ -1279,7 +1891,6 @@ function LoginScreen(props: {
   const [cameraReady, setCameraReady] = useState(false);
   const [capturingSelfie, setCapturingSelfie] = useState(false);
   const [cameraError, setCameraError] = useState('');
-  const [selectedRole, setSelectedRole] = useState<'superadmin' | 'admin' | null>('superadmin');
   const passwordInput = useRef<TextInputInstance>(null);
   const cameraRef = useRef<CameraView>(null);
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
@@ -1330,12 +1941,6 @@ function LoginScreen(props: {
     }
   };
 
-  const selectAccount = (role: 'superadmin' | 'admin') => {
-    setSelectedRole(role);
-    props.onAccountSelect(role);
-    requestAnimationFrame(() => passwordInput.current?.focus());
-  };
-
   return (
     <View style={loginStyles.root}>
       <StatusBar style="light" />
@@ -1367,35 +1972,6 @@ function LoginScreen(props: {
 
           {/* ── Form card ── */}
           <View style={loginStyles.formCard}>
-            {/* Account selector */}
-            {/* <Text style={loginStyles.sectionLabel}>SELECT ACCOUNT TYPE</Text>
-            <View style={loginStyles.roleRow}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityState={{ selected: selectedRole === 'superadmin' }}
-                onPress={() => selectAccount('superadmin')}
-                style={[loginStyles.roleChip, selectedRole === 'superadmin' && loginStyles.roleSuperadmin]}
-              >
-                <Text style={loginStyles.roleEmoji}>👑</Text>
-                <View>
-                  <Text style={[loginStyles.roleTitle, selectedRole === 'superadmin' && loginStyles.roleTitleActiveSA]}>Superadmin</Text>
-                  <Text style={loginStyles.roleHint}>Venue-wide overview</Text>
-                </View>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityState={{ selected: selectedRole === 'admin' }}
-                onPress={() => selectAccount('admin')}
-                style={[loginStyles.roleChip, selectedRole === 'admin' && loginStyles.roleOwner]}
-              >
-                <Text style={loginStyles.roleEmoji}>🏬</Text>
-                <View>
-                  <Text style={[loginStyles.roleTitle, selectedRole === 'admin' && loginStyles.roleTitleActiveOwner]}>Stall Owner</Text>
-                  <Text style={loginStyles.roleHint}>Your stall analytics</Text>
-                </View>
-              </Pressable>
-            </View> */}
-
             {/* Email */}
             <Text style={loginStyles.fieldLabel}>EMAIL ADDRESS</Text>
             <View style={loginStyles.inputWrap}>
@@ -1405,12 +1981,7 @@ function LoginScreen(props: {
                 autoComplete="username"
                 keyboardType="email-address"
                 onSubmitEditing={() => passwordInput.current?.focus()}
-                onChangeText={(value) => {
-                  props.onEmailChange(value);
-                  if (value !== (selectedRole === 'superadmin' ? 'superadmin@exhibit.com' : 'owner@exhibit.com')) {
-                    setSelectedRole(null);
-                  }
-                }}
+                onChangeText={props.onEmailChange}
                 placeholder="you@company.com"
                 placeholderTextColor="#A4AEA7"
                 returnKeyType="next"
@@ -1565,6 +2136,37 @@ function LoginScreen(props: {
                 </Pressable>
               </View>
 
+              <Text style={loginStyles.modalLabel}>Phone (Optional)</Text>
+              <TextInput
+                autoComplete="tel"
+                keyboardType="phone-pad"
+                onChangeText={props.onPhoneChange}
+                placeholder="Phone number"
+                placeholderTextColor="#7E8B9D"
+                style={loginStyles.modalInput}
+                value={props.phone}
+              />
+
+              <Text style={loginStyles.modalLabel}>Company (Optional)</Text>
+              <TextInput
+                autoCapitalize="words"
+                onChangeText={props.onCompanyChange}
+                placeholder="Company name"
+                placeholderTextColor="#7E8B9D"
+                style={loginStyles.modalInput}
+                value={props.company}
+              />
+
+              <Text style={loginStyles.modalLabel}>Designation (Optional)</Text>
+              <TextInput
+                autoCapitalize="words"
+                onChangeText={props.onDesignationChange}
+                placeholder="Job title"
+                placeholderTextColor="#7E8B9D"
+                style={loginStyles.modalInput}
+                value={props.designation}
+              />
+
               <Text style={loginStyles.modalLabel}>Profile Photo (Front Face for Biometric Matching)</Text>
               <View style={loginStyles.photoRow}>
                 <Pressable
@@ -1716,27 +2318,6 @@ const loginStyles = StyleSheet.create({
     paddingBottom: 16,
     marginTop: -4,
   },
-  sectionLabel: { color: '#65736A', fontSize: 10, fontWeight: '800', letterSpacing: 1.1, marginBottom: 10 },
-  roleRow: { flexDirection: 'row', gap: 10, marginBottom: 22 },
-  roleChip: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    paddingVertical: 14,
-    paddingHorizontal: 12,
-    borderRadius: 14,
-    backgroundColor: colors.white,
-    borderWidth: 1.5,
-    borderColor: colors.line,
-  },
-  roleSuperadmin: { backgroundColor: '#F1ECF9', borderColor: '#CBB8EA' },
-  roleOwner: { backgroundColor: colors.mint, borderColor: '#AFD9C5' },
-  roleEmoji: { fontSize: 20 },
-  roleTitle: { color: colors.ink, fontSize: 12, fontWeight: '700' },
-  roleTitleActiveSA: { color: '#7246A5' },
-  roleTitleActiveOwner: { color: colors.greenDark },
-  roleHint: { color: colors.muted, fontSize: 10, marginTop: 2 },
   visitorPrompt: { color: '#6F7D75', fontSize: 12, textAlign: 'center', marginTop: 18, marginBottom: 8 },
   visitorButton: { minHeight: 52, borderRadius: 12, borderWidth: 1, borderColor: '#8ABDE2', backgroundColor: '#DCEBFA', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingHorizontal: 12 },
   visitorIcon: { fontSize: 14 },
@@ -1859,19 +2440,43 @@ function ProfileScreen({
   const [saving, setSaving] = useState(false);
   const [editFullName, setEditFullName] = useState('');
   const [editEmail, setEditEmail] = useState('');
+  const [editPhone, setEditPhone] = useState('');
   const [editPassword, setEditPassword] = useState('');
   const [photoPreviewUri, setPhotoPreviewUri] = useState<string | null>(null);
   const [cameraVisible, setCameraVisible] = useState(false);
   const [cameraReady, setCameraReady] = useState(false);
   const [capturingPhoto, setCapturingPhoto] = useState(false);
   const [cameraError, setCameraError] = useState('');
+  const [registeringNotifications, setRegisteringNotifications] = useState(false);
+  const [notificationMessage, setNotificationMessage] = useState('');
+  const [notificationError, setNotificationError] = useState('');
   const cameraRef = useRef<CameraView>(null);
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
+
+  useEffect(() => {
+    let active = true;
+    void SecureStore.getItemAsync(PUSH_TOKEN_KEY)
+      .then((token) => {
+        if (active && token) setNotificationMessage('Notifications are enabled for this device.');
+      })
+      .catch((statusError: unknown) => {
+        if (active) {
+          setNotificationError(statusError instanceof Error
+            ? statusError.message
+            : 'Could not check notification registration.');
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const loadProfile = useCallback(async () => {
     setRefreshing(true);
     setError('');
     try {
-      const response = await request<unknown>('/api/v1/auth/me', session.access_token);
+      const profileEndpoint = session.role === 'customer' ? '/api/v1/customers/me' : '/api/v1/auth/me';
+      const response = await request<unknown>(profileEndpoint, session.access_token);
       setProfile(readProfileRecord(response));
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Unable to load your profile.');
@@ -1886,7 +2491,16 @@ function ProfileScreen({
 
   const name = getFirstString(profile ?? {}, ['full_name', 'name']) ?? session.full_name;
   const email = getFirstString(profile ?? {}, ['email']) ?? session.email;
+  const phone = getFirstString(profile ?? {}, ['phone', 'phone_number']) ?? '';
   const role = getFirstString(profile ?? {}, ['role']) ?? session.role;
+  const normalizedRole = role.toLowerCase();
+  const roleLabel = normalizedRole === 'admin'
+    ? 'Stall Admin'
+    : normalizedRole === 'superadmin'
+      ? 'Superadmin'
+      : normalizedRole === 'customer'
+        ? 'Customer'
+        : role.replace(/_/g, ' ');
   const photo = photoPreviewUri
     ?? getFirstString(profile ?? {}, ['profile_photo', 'profile_photo_url', 'photo_url', 'image_url'])
     ?? session.profile_photo
@@ -1897,9 +2511,26 @@ function ProfileScreen({
   const userId = getFirstNumber(profile ?? {}, ['id', 'user_id']) ?? session.user_id ?? null;
   const canEditProfile = session.role === 'customer' || session.role === 'superadmin';
 
+  const enableNotifications = async () => {
+    setRegisteringNotifications(true);
+    setNotificationMessage('');
+    setNotificationError('');
+    try {
+      await registerForPushNotificationsAsync(session.access_token);
+      setNotificationMessage('Notifications are enabled for this device.');
+    } catch (pushError) {
+      setNotificationError(pushError instanceof Error
+        ? pushError.message
+        : 'Could not enable push notifications.');
+    } finally {
+      setRegisteringNotifications(false);
+    }
+  };
+
   const startEditing = () => {
     setEditFullName(name);
     setEditEmail(email);
+    setEditPhone(phone);
     setEditPassword('');
     setUpdateError('');
     setEditing(true);
@@ -1931,16 +2562,22 @@ function ProfileScreen({
       const endpoint = session.role === 'customer'
         ? '/api/v1/customers/me'
         : `/api/v1/users/${userId}`;
-      const updates: { full_name: string; email: string; password?: string } = {
+      const updates: { full_name: string; email: string; phone?: string | null; password?: string } = {
         full_name: fullName,
         email: nextEmail,
       };
+      if (session.role === 'customer') updates.phone = editPhone.trim() || null;
       if (editPassword) updates.password = editPassword;
       await request<unknown>(endpoint, session.access_token, {
         method: session.role === 'customer' ? 'PATCH' : 'PUT',
         body: JSON.stringify(updates),
       });
-      setProfile((current) => ({ ...(current ?? {}), full_name: fullName, email: nextEmail }));
+      setProfile((current) => ({
+        ...(current ?? {}),
+        full_name: fullName,
+        email: nextEmail,
+        ...(session.role === 'customer' ? { phone: editPhone.trim() || null } : {}),
+      }));
       setEditing(false);
       setEditPassword('');
       try {
@@ -2041,9 +2678,9 @@ function ProfileScreen({
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void loadProfile()} tintColor={colors.green} />}
       >
       <View style={styles.profileHeader}>
-        <Text style={styles.dateText}>ACCOUNT</Text>
-        <Text style={styles.title}>Your profile</Text>
-        <Text style={styles.subtitle}>Your current ExhibitVision account details.</Text>
+        <Text style={styles.profileEyebrow}>ACCOUNT</Text>
+        <Text style={styles.profileTitle}>My Profile</Text>
+        <Text style={styles.profileSubtitle}>Manage your personal account details.</Text>
       </View>
       {error ? (
         <View style={styles.errorBanner}>
@@ -2052,32 +2689,38 @@ function ProfileScreen({
         </View>
       ) : null}
       <View style={styles.profileCard}>
-        {photoSourceUri ? (
-          <Image
-            accessibilityLabel={`${name} profile photo`}
-            resizeMode="cover"
-            source={{ uri: photoSourceUri }}
-            style={styles.profilePhoto}
-          />
-        ) : (
-          <View style={[styles.profilePhoto, styles.profilePhotoFallback]}>
-            <Text style={styles.profilePhotoInitial}>{name.slice(0, 1).toUpperCase()}</Text>
+        <View style={styles.profileHero}>
+          <View style={styles.profileAvatarWrap}>
+            {photoSourceUri ? (
+              <Image
+                accessibilityLabel={`${name} profile photo`}
+                resizeMode="cover"
+                source={{ uri: photoSourceUri }}
+                style={styles.profilePhoto}
+              />
+            ) : (
+              <View style={[styles.profilePhoto, styles.profilePhotoFallback]}>
+                <Text style={styles.profilePhotoInitial}>{name.slice(0, 1).toUpperCase()}</Text>
+              </View>
+            )}
           </View>
-        )}
-        {session.role === 'customer' ? (
-          <Pressable
-            accessibilityRole="button"
-            disabled={capturingPhoto}
-            onPress={() => void openPhotoCamera()}
-            style={[styles.profilePhotoUpdateButton, capturingPhoto && styles.customerActionDisabled]}
-          >
-            <Text style={styles.profilePhotoUpdateText}>
-              {capturingPhoto ? 'Updating photo…' : photo ? 'Update profile photo' : 'Add profile photo'}
-            </Text>
-          </Pressable>
-        ) : null}
-        <Text style={styles.profileName}>{name}</Text>
-        <Text style={styles.profileRole}>{role.replace(/_/g, ' ').toUpperCase()}</Text>
+          <View style={styles.profileIdentity}>
+            <Text style={styles.profileName}>{name}</Text>
+            <Text style={styles.profileRole}>{roleLabel.toUpperCase()}</Text>
+          </View>
+          {session.role === 'customer' ? (
+            <Pressable
+              accessibilityRole="button"
+              disabled={capturingPhoto}
+              onPress={() => void openPhotoCamera()}
+              style={[styles.profilePhotoUpdateButton, capturingPhoto && styles.customerActionDisabled]}
+            >
+              <Text style={styles.profilePhotoUpdateText}>
+                {capturingPhoto ? 'Updating…' : photo ? 'Change photo' : 'Add photo'}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
         {editing ? (
           <View style={styles.profileDetails}>
             <View style={styles.profileField}>
@@ -2101,6 +2744,19 @@ function ProfileScreen({
                 value={editEmail}
               />
             </View>
+            {session.role === 'customer' ? (
+              <View style={styles.profileField}>
+                <Text style={styles.profileFieldLabel}>PHONE NUMBER (OPTIONAL)</Text>
+                <TextInput
+                  autoComplete="tel"
+                  editable={!saving}
+                  keyboardType="phone-pad"
+                  onChangeText={setEditPhone}
+                  style={styles.profileInput}
+                  value={editPhone}
+                />
+              </View>
+            ) : null}
             <View style={styles.profileField}>
               <Text style={styles.profileFieldLabel}>NEW PASSWORD (OPTIONAL)</Text>
               <TextInput
@@ -2114,7 +2770,7 @@ function ProfileScreen({
             </View>
             <View style={styles.profileField}>
               <Text style={styles.profileFieldLabel}>ACCOUNT TYPE</Text>
-              <Text style={styles.profileFieldValue}>{role}</Text>
+              <Text style={styles.profileFieldValue}>{roleLabel}</Text>
             </View>
             <View style={styles.profileEditActions}>
               <Pressable
@@ -2148,9 +2804,15 @@ function ProfileScreen({
                 <Text style={styles.profileFieldLabel}>EMAIL ADDRESS</Text>
                 <Text style={styles.profileFieldValue}>{email}</Text>
               </View>
+              {session.role === 'customer' ? (
+                <View style={styles.profileField}>
+                  <Text style={styles.profileFieldLabel}>PHONE NUMBER</Text>
+                  <Text style={styles.profileFieldValue}>{phone || 'Not provided'}</Text>
+                </View>
+              ) : null}
               <View style={styles.profileField}>
                 <Text style={styles.profileFieldLabel}>ACCOUNT TYPE</Text>
-                <Text style={styles.profileFieldValue}>{role}</Text>
+                <Text style={styles.profileFieldValue}>{roleLabel}</Text>
               </View>
             </View>
             {canEditProfile ? (
@@ -2166,6 +2828,24 @@ function ProfileScreen({
             )}
           </>
         )}
+      </View>
+      <View style={styles.notificationCard}>
+        <View style={styles.notificationCopy}>
+          <Text style={styles.notificationTitle}>Push notifications</Text>
+          <Text style={styles.notificationDescription}>Receive updates for this account on your device.</Text>
+        </View>
+        <Pressable
+          accessibilityRole="button"
+          disabled={registeringNotifications}
+          onPress={() => void enableNotifications()}
+          style={[styles.notificationButton, registeringNotifications && styles.customerActionDisabled]}
+        >
+          {registeringNotifications
+            ? <ActivityIndicator size="small" color={colors.white} />
+            : <Text style={styles.notificationButtonText}>Enable</Text>}
+        </Pressable>
+        {notificationMessage ? <Text style={styles.notificationSuccess}>{notificationMessage}</Text> : null}
+        {notificationError ? <Text accessibilityRole="alert" style={styles.notificationError}>{notificationError}</Text> : null}
       </View>
       {updateError ? (
         <View style={styles.errorBanner}>
@@ -2241,7 +2921,13 @@ function ProfileScreen({
   );
 }
 
-function VenueDashboard({ analytics }: { analytics: VenueAnalytics }) {
+function VenueDashboard({
+  analytics,
+  onAddStall,
+}: {
+  analytics: VenueAnalytics;
+  onAddStall: () => void;
+}) {
   return (
     <>
       <View style={styles.metricGrid}>
@@ -2254,7 +2940,20 @@ function VenueDashboard({ analytics }: { analytics: VenueAnalytics }) {
         <MetricCard label="ACTIVE STALLS" value={analytics.total_shops} note="across venue" />
         <MetricCard label="CAMERAS ONLINE" value={`${analytics.online_cameras}/${analytics.total_cameras}`} note={`${analytics.offline_cameras} offline`} />
       </View>
-      <TrafficChart traffic={analytics.hourly_venue_traffic} title="Venue traffic" subtitle="Entries and exits by hour" />
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Add booth or stall"
+        onPress={onAddStall}
+        style={styles.addStallButton}
+      >
+        <Text style={styles.addStallButtonText}>+ Add Booth / Stall</Text>
+      </Pressable>
+      <TrafficChart
+        traffic={analytics.hourly_venue_traffic}
+        title="Hourly Traffic Dynamics"
+        subtitle="Hourly progression of visitor arrival and departure waves across all stalls"
+        live
+      />
       <View style={styles.sectionHeading}>
         <Text style={styles.sectionTitle}>Busiest stalls</Text>
         <Text style={styles.sectionMeta}>TODAY</Text>
@@ -2275,10 +2974,228 @@ function VenueDashboard({ analytics }: { analytics: VenueAnalytics }) {
   );
 }
 
-function ShopDashboard({ analytics }: { analytics: ShopAnalytics }) {
+function BrandOverviewDashboard({ overview }: { overview: BrandOverviewDashboardData }) {
+  const savedCustomers = overview.savedCustomers ?? [];
+  const [searchQuery, setSearchQuery] = useState('');
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'ai' | 'digital'>('all');
+
+  const isAiSource = (source: string) =>
+    /(ai|camera|edge|check[\s_-]?in|booth[\s_-]?visit)/i.test(source) && !/manual/i.test(source);
+
+  const filteredCustomers = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return savedCustomers.filter((customer) => {
+      const matchesSource = sourceFilter === 'all'
+        || (sourceFilter === 'ai' ? isAiSource(customer.source) : !isAiSource(customer.source));
+      if (!matchesSource) return false;
+      if (!q) return true;
+      return [
+        customer.fullName,
+        customer.email,
+        customer.phone,
+        customer.company,
+        customer.attendeeType,
+        customer.brandName,
+        customer.brandCode,
+        customer.stallName,
+        customer.stallCode,
+        customer.notes,
+        customer.visitorId,
+      ]
+        .filter((item): item is string => Boolean(item))
+        .join(' ')
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [savedCustomers, searchQuery, sourceFilter]);
+
+  return (
+    <>
+      <View style={styles.metricGrid}>
+        <MetricCard
+          label="ASSIGNED STALLS"
+          value={overview.totalStalls ?? '—'}
+          note="across your brand"
+          accent
+        />
+        <MetricCard label="TOTAL CAMERAS" value={overview.totalCameras ?? '—'} note="assigned to your stalls" />
+        <MetricCard label="TOTAL VISITORS" value={overview.totalVisitors ?? '—'} note="recognized across stalls" />
+        <MetricCard label="LIVE OCCUPANCY" value={overview.currentOccupancy ?? '—'} note="visitors in your stalls" />
+      </View>
+      <View style={styles.sectionHeading}>
+        <Text style={styles.sectionTitle}>Brand-wise stall overview</Text>
+        <Text style={styles.sectionMeta}>{overview.brands.length} BRANDS</Text>
+      </View>
+      <View style={styles.listCard}>
+        {overview.brandOverviewError ? (
+          <Text style={styles.savedLeadError}>{overview.brandOverviewError}</Text>
+        ) : overview.brands.length ? overview.brands.map((brand, index) => (
+          <View key={`${brand.name}-${index}`} style={[styles.shopRow, index > 0 && styles.rowBorder]}>
+            <View style={styles.rankBadge}><Text style={styles.rankText}>{String(index + 1).padStart(2, '0')}</Text></View>
+            <View style={styles.shopInfo}>
+              <Text numberOfLines={1} style={styles.shopName}>{brand.name}</Text>
+              <Text style={styles.shopCode}>
+                {brand.totalStalls ?? '—'} stalls · {brand.totalCameras ?? '—'} cameras · {brand.totalVisitors ?? '—'} visitors
+              </Text>
+            </View>
+            <View style={styles.occupancyPill}>
+              <Text style={styles.occupancyText}>{brand.currentOccupancy ?? '—'} inside</Text>
+            </View>
+          </View>
+        )) : (
+          <Text style={styles.emptyInline}>No assigned stalls were returned for this brand.</Text>
+        )}
+      </View>
+      <View style={styles.sectionHeading}>
+        <Text style={styles.sectionTitle}>Customers who saved my brands</Text>
+        <Text style={styles.sectionMeta}>
+          {overview.savedCustomersError ? 'UNAVAILABLE' : `${savedCustomers.length} SAVED`}
+        </Text>
+      </View>
+      {savedCustomers.length > 0 ? (
+        <View style={styles.savedLeadToolbar}>
+          <TextInput
+            accessibilityLabel="Search customers who saved my brands"
+            onChangeText={setSearchQuery}
+            placeholder="Search name, email, phone, company, brand..."
+            placeholderTextColor="#8B9890"
+            style={styles.savedLeadSearch}
+            value={searchQuery}
+          />
+          <View style={styles.savedLeadFilters}>
+            {([
+              { id: 'all', label: `All (${savedCustomers.length})` },
+              { id: 'digital', label: 'Saved Card' },
+              { id: 'ai', label: 'AI Check-in' },
+            ] as const).map((chip) => {
+              const active = sourceFilter === chip.id;
+              return (
+                <Pressable
+                  key={chip.id}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => setSourceFilter(chip.id)}
+                  style={[styles.savedLeadFilterChip, active && styles.savedLeadFilterChipActive]}
+                >
+                  <Text style={[styles.savedLeadFilterText, active && styles.savedLeadFilterTextActive]}>
+                    {chip.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+      ) : null}
+      <View style={styles.listCard}>
+        {overview.savedCustomersError ? (
+          <Text style={styles.savedLeadError}>{overview.savedCustomersError}</Text>
+        ) : filteredCustomers.length ? filteredCustomers.map((customer, index) => {
+          const initials = customer.fullName.trim().split(/\s+/).slice(0, 2).map((part) => part[0] ?? '').join('').toUpperCase() || 'V';
+          const companyRole = [customer.company, customer.attendeeType]
+            .filter((value): value is string => Boolean(value))
+            .join(' · ');
+          const brandLabel = customer.brandName
+            ? `${customer.brandName}${customer.brandCode ? ` (${customer.brandCode})` : ''}`
+            : null;
+          const stallLabel = customer.stallName ?? customer.stallCode;
+          const location = [brandLabel, stallLabel]
+            .filter((value): value is string => Boolean(value))
+            .join(' · ');
+          const sourceText = isAiSource(customer.source)
+            ? 'AI Check-in'
+            : customer.source
+              ? customer.source.replace(/[_-]+/g, ' ')
+              : 'Saved card';
+          return (
+            <View key={`${customer.id}-${index}`} style={[styles.savedLeadCard, index > 0 && styles.rowBorder]}>
+              <View style={styles.savedLeadTop}>
+                <View style={styles.rankBadge}>
+                  <Text style={styles.rankText}>{initials}</Text>
+                </View>
+                <View style={styles.shopInfo}>
+                  <Text numberOfLines={1} style={styles.savedLeadName}>{customer.fullName}</Text>
+                  {companyRole ? (
+                    <Text numberOfLines={1} style={styles.savedLeadCompany}>{companyRole}</Text>
+                  ) : null}
+                </View>
+                <View style={styles.occupancyPill}>
+                  <Text style={styles.occupancyText}>{sourceText}</Text>
+                </View>
+              </View>
+              <View style={styles.savedLeadBody}>
+                {customer.email ? (
+                  <Text style={styles.savedLeadContact}>✉ {customer.email}</Text>
+                ) : null}
+                {customer.phone ? (
+                  <Text style={styles.savedLeadContact}>☎ {customer.phone}</Text>
+                ) : null}
+                {!customer.email && !customer.phone ? (
+                  <Text style={styles.savedLeadContact}>Contact details not shared</Text>
+                ) : null}
+                {location ? (
+                  <Text style={styles.savedLeadDetails}>
+                    {location}{customer.dwell ? ` · ${customer.dwell} dwell` : ''}
+                  </Text>
+                ) : null}
+                {customer.notes ? (
+                  <Text style={styles.savedLeadNotes}>Note: {customer.notes}</Text>
+                ) : null}
+                {(customer.visitorId || customer.savedAt) ? (
+                  <Text style={styles.savedLeadDetails}>
+                    {customer.visitorId ? `Visitor #${customer.visitorId}` : ''}
+                    {customer.visitorId && customer.savedAt ? ' · ' : ''}
+                    {customer.savedAt ? formatSavedLeadDate(customer.savedAt) : ''}
+                  </Text>
+                ) : null}
+              </View>
+            </View>
+          );
+        }) : savedCustomers.length > 0 ? (
+          <Text style={styles.emptyInline}>No saved customers match your current search or filter.</Text>
+        ) : (
+          <Text style={styles.emptyInline}>No customers have saved your brand cards yet.</Text>
+        )}
+      </View>
+    </>
+  );
+}
+
+function formatSavedLeadDate(value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+}
+
+function ShopDashboard({
+  analytics,
+  onExport,
+  onProvisionCameras,
+}: {
+  analytics: ShopAnalytics;
+  onExport: () => Promise<void>;
+  onProvisionCameras?: (shopId: number) => Promise<void>;
+}) {
+  const [exporting, setExporting] = useState(false);
+  const [provisioning, setProvisioning] = useState(false);
   const occupancyPercent = analytics.max_capacity > 0
     ? Math.min(100, Math.max(0, analytics.capacity_percentage))
     : 0;
+  const handleExport = async () => {
+    setExporting(true);
+    try {
+      await onExport();
+    } finally {
+      setExporting(false);
+    }
+  };
+  const handleProvision = async () => {
+    if (!onProvisionCameras || provisioning) return;
+    setProvisioning(true);
+    try {
+      await onProvisionCameras(analytics.shop_id);
+    } finally {
+      setProvisioning(false);
+    }
+  };
   return (
     <>
       <View style={styles.shopHero}>
@@ -2298,6 +3215,18 @@ function ShopDashboard({ analytics }: { analytics: ShopAnalytics }) {
         <Text style={styles.heroCaption}>CURRENT OCCUPANCY</Text>
       </View>
 
+      {analytics.max_capacity > 0 && analytics.current_occupancy >= analytics.max_capacity ? (
+        <View accessibilityRole="alert" style={styles.capacityAlert}>
+          <View style={styles.capacityAlertDot} />
+          <View style={styles.capacityAlertCopy}>
+            <Text style={styles.capacityAlertTitle}>Stall at capacity</Text>
+            <Text style={styles.capacityAlertText}>
+              Current occupancy has reached the configured limit of {analytics.max_capacity}.
+            </Text>
+          </View>
+        </View>
+      ) : null}
+
       <View style={styles.metricGrid}>
         <MetricCard
           label="ENTRIES TODAY"
@@ -2307,6 +3236,18 @@ function ShopDashboard({ analytics }: { analytics: ShopAnalytics }) {
         <MetricCard label="EXITS TODAY" value={analytics.total_exits_today} note="tracked exits" />
       </View>
 
+      <Pressable
+        accessibilityRole="button"
+        disabled={exporting}
+        onPress={() => void handleExport()}
+        style={[styles.shopExportButton, exporting && styles.customerActionDisabled]}
+      >
+        {exporting
+          ? <ActivityIndicator size="small" color={colors.green} />
+          : <Text style={styles.shopExportIcon}>↓</Text>}
+        <Text style={styles.shopExportText}>{exporting ? 'Preparing CSV…' : 'Export stall traffic CSV'}</Text>
+      </Pressable>
+
       <TrafficChart traffic={analytics.hourly_traffic} title="Traffic today" subtitle="Visitors by hour" />
 
       <View style={styles.sectionHeading}>
@@ -2314,19 +3255,43 @@ function ShopDashboard({ analytics }: { analytics: ShopAnalytics }) {
         <Text style={styles.sectionMeta}>{analytics.cameras.length} DEVICES</Text>
       </View>
       <View style={styles.listCard}>
-        {analytics.cameras.length ? analytics.cameras.map((camera, index) => (
-          <View key={camera.id} style={[styles.cameraRow, index > 0 && styles.rowBorder]}>
-            <View style={styles.cameraIcon}><Text style={styles.cameraIconText}>◉</Text></View>
-            <View style={styles.shopInfo}>
-              <Text style={styles.shopName}>{camera.name}</Text>
-              <Text style={styles.shopCode}>{camera.camera_type} CAMERA</Text>
+        {analytics.cameras.length ? analytics.cameras.map((camera, index) => {
+          const isOnline = camera.status === 'ONLINE';
+          const lastSeenText = camera.last_seen
+            ? new Date(camera.last_seen).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            : 'Never pinged';
+          return (
+            <View key={camera.id} style={[styles.cameraRow, index > 0 && styles.rowBorder]}>
+              <View style={styles.cameraIcon}><Text style={styles.cameraIconText}>◉</Text></View>
+              <View style={styles.shopInfo}>
+                <Text style={styles.shopName}>{camera.name}</Text>
+                <Text style={styles.shopCode}>
+                  {camera.camera_type} CAMERA · IP: {camera.ip_address || 'Not assigned'} · Last ping: {lastSeenText}
+                </Text>
+              </View>
+              <View style={styles.statusGroup}>
+                <View style={[styles.statusDot, !isOnline && styles.statusDotOffline]} />
+                <Text style={[styles.statusText, !isOnline && styles.statusOffline]}>{camera.status}</Text>
+              </View>
             </View>
-            <View style={styles.statusGroup}>
-              <View style={[styles.statusDot, camera.status !== 'ONLINE' && styles.statusDotOffline]} />
-              <Text style={[styles.statusText, camera.status !== 'ONLINE' && styles.statusOffline]}>{camera.status}</Text>
-            </View>
+          );
+        }) : (
+          <View style={{ paddingVertical: 14, alignItems: 'center', gap: 8 }}>
+            <Text style={styles.emptyInline}>No cameras registered for this stall.</Text>
+            {onProvisionCameras ? (
+              <Pressable
+                accessibilityRole="button"
+                disabled={provisioning}
+                onPress={() => void handleProvision()}
+                style={[styles.galleryRefresh, provisioning && styles.customerActionDisabled]}
+              >
+                <Text style={styles.galleryRefreshText}>
+                  {provisioning ? 'Configuring…' : '⚡ Provision Default Cameras (Entry & Exit)'}
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
-        )) : <Text style={styles.emptyInline}>No cameras registered for this stall.</Text>}
+        )}
       </View>
 
       {analytics.peak_hour ? <Text style={styles.peakNote}>Peak traffic is usually around {analytics.peak_hour}.</Text> : null}
@@ -2344,36 +3309,137 @@ function MetricCard({ label, value, note, accent = false }: { label: string; val
   );
 }
 
-function TrafficChart({ traffic, title, subtitle }: { traffic: ShopAnalytics['hourly_traffic']; title: string; subtitle: string }) {
-  const points = traffic.slice(-8);
-  const maxValue = Math.max(1, ...points.flatMap((point) => [point.entries, point.exits]));
+function TrafficChart({
+  traffic,
+  title,
+  subtitle,
+  live = false,
+}: {
+  traffic: ShopAnalytics['hourly_traffic'];
+  title: string;
+  subtitle: string;
+  live?: boolean;
+}) {
+  const [mode, setMode] = useState<'entries-exits' | 'net-flow'>('entries-exits');
+  const hourlyPoints = Array.from({ length: 24 }, (_, hour) => ({ hour, entries: 0, exits: 0 }));
+  traffic.forEach((point) => {
+    const match = /^(\d{1,2})(?::\d{2})?(?::\d{2})?\s*(AM|PM)?$/i.exec(point.hour.trim());
+    if (!match) return;
+    let hour = Number(match[1]);
+    if (match[2]) {
+      if (hour < 1 || hour > 12) return;
+      hour = hour % 12 + (match[2].toUpperCase() === 'PM' ? 12 : 0);
+    }
+    if (hour < 0 || hour > 23) return;
+    hourlyPoints[hour].entries += point.entries;
+    hourlyPoints[hour].exits += point.exits;
+  });
+  const netFlows = hourlyPoints.map((point) => point.entries - point.exits);
+  const maxValue = Math.max(
+    1,
+    ...hourlyPoints.flatMap((point) => [point.entries, point.exits]),
+    ...netFlows.map((flow) => Math.abs(flow)),
+  );
+  const middleTick = Math.ceil(maxValue / 2);
+  const chartHasData = traffic.length > 0;
   return (
     <View style={styles.chartCard}>
-      <View style={styles.chartHeader}>
-        <View>
+      <View style={styles.chartHeading}>
+        <View style={styles.chartHeadingText}>
           <Text style={styles.chartTitle}>{title}</Text>
-          <Text style={styles.chartSubtitle}>{subtitle}</Text>
+          {live ? (
+            <View style={styles.chartLiveBadge}>
+              <View style={styles.chartLiveDot} />
+              <Text style={styles.chartLiveText}>LIVE</Text>
+            </View>
+          ) : null}
         </View>
-        <View style={styles.legend}>
-          <View style={styles.legendItem}><View style={styles.legendEntry} /><Text style={styles.legendText}>In</Text></View>
-          <View style={styles.legendItem}><View style={styles.legendExit} /><Text style={styles.legendText}>Out</Text></View>
-        </View>
+        <Text style={styles.chartSubtitle}>{subtitle}</Text>
       </View>
-      {points.length ? (
-        <View style={styles.chartBars}>
-          {points.map((point, index) => {
-            const label = point.hour.length > 5 ? point.hour.slice(0, 5) : point.hour;
-            return (
-              <View key={`${point.hour}-${index}`} style={styles.chartColumn}>
-                <View style={styles.barPair}>
-                  <View style={[styles.bar, styles.barEntry, { height: Math.max(3, (point.entries / maxValue) * 92) }]} />
-                  <View style={[styles.bar, styles.barExit, { height: Math.max(3, (point.exits / maxValue) * 92) }]} />
-                </View>
-                <Text numberOfLines={1} style={styles.chartLabel}>{label}</Text>
+      {chartHasData ? (
+        <>
+          <View style={styles.chartModeSwitch}>
+            <Pressable
+              accessibilityRole="tab"
+              accessibilityState={{ selected: mode === 'entries-exits' }}
+              onPress={() => setMode('entries-exits')}
+              style={[styles.chartModeButton, mode === 'entries-exits' && styles.chartModeButtonActive]}
+            >
+              <Text style={[styles.chartModeText, mode === 'entries-exits' && styles.chartModeTextActive]}>Entries vs Exits</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="tab"
+              accessibilityState={{ selected: mode === 'net-flow' }}
+              onPress={() => setMode('net-flow')}
+              style={[styles.chartModeButton, mode === 'net-flow' && styles.chartModeButtonActive]}
+            >
+              <Text style={[styles.chartModeText, mode === 'net-flow' && styles.chartModeTextActive]}>Net Flow Trend</Text>
+            </Pressable>
+          </View>
+          <View style={styles.chartLegend}>
+            {mode === 'entries-exits' ? (
+              <>
+                <View style={styles.legendItem}><View style={styles.legendEntry} /><Text style={styles.legendText}>Arrivals (Entries)</Text></View>
+                <View style={styles.legendItem}><View style={styles.legendExit} /><Text style={styles.legendText}>Departures (Exits)</Text></View>
+              </>
+            ) : (
+              <>
+                <View style={styles.legendItem}><View style={styles.legendEntry} /><Text style={styles.legendText}>Positive net flow</Text></View>
+                <View style={styles.legendItem}><View style={styles.legendExit} /><Text style={styles.legendText}>Negative net flow</Text></View>
+              </>
+            )}
+          </View>
+          <View style={styles.chartGraph}>
+            <View style={styles.chartAxis}>
+              <Text style={styles.chartAxisLabel}>{mode === 'net-flow' ? `+${maxValue}` : maxValue}</Text>
+              <Text style={styles.chartAxisLabel}>{mode === 'net-flow' ? '0' : middleTick}</Text>
+              <Text style={styles.chartAxisLabel}>{mode === 'net-flow' ? `−${maxValue}` : 0}</Text>
+            </View>
+            <View style={styles.chartPlot}>
+              <View style={[styles.chartGridLine, styles.chartGridTop]} />
+              <View style={[styles.chartGridLine, styles.chartGridMiddle]} />
+              <View style={[styles.chartGridLine, styles.chartGridBottom]} />
+              <View style={styles.chartBars}>
+                {hourlyPoints.map((point) => {
+                  const netFlow = netFlows[point.hour];
+                  const netBarHeight = Math.abs(netFlow) / maxValue * 48;
+                  return (
+                    <View
+                      accessibilityLabel={`${String(point.hour).padStart(2, '0')}:00: ${point.entries} arrivals, ${point.exits} departures, net flow ${netFlow}`}
+                      key={point.hour}
+                      style={styles.chartColumn}
+                    >
+                      {mode === 'entries-exits' ? (
+                        <View style={styles.barPair}>
+                          <View style={[styles.bar, styles.barEntry, { height: (point.entries / maxValue) * 112 }]} />
+                          <View style={[styles.bar, styles.barExit, { height: (point.exits / maxValue) * 112 }]} />
+                        </View>
+                      ) : (
+                        <View
+                          style={[
+                            styles.netFlowBar,
+                            netFlow >= 0 ? styles.barEntry : styles.barExit,
+                            { height: netBarHeight, top: netFlow >= 0 ? 56 - netBarHeight : 56 },
+                          ]}
+                        />
+                      )}
+                    </View>
+                  );
+                })}
               </View>
-            );
-          })}
-        </View>
+              <View style={styles.chartLabels}>
+                {hourlyPoints.map((point) => {
+                  const showLabel = point.hour % 3 === 0 || point.hour === 23;
+                  return (
+                    <Text key={point.hour} numberOfLines={1} style={styles.chartLabel}>
+                      {showLabel ? String(point.hour).padStart(2, '0') : ''}
+                    </Text>
+                  );
+                })}
+              </View>
+            </View>
+          </View>
+        </>
       ) : (
         <View style={styles.chartEmpty}><Text style={styles.muted}>Hourly traffic will appear as visitors arrive.</Text></View>
       )}
@@ -2393,22 +3459,36 @@ const styles = StyleSheet.create({
   page: { paddingHorizontal: 22, paddingBottom: 36 },
   profilePage: { flexGrow: 1, paddingHorizontal: 22, paddingTop: 24, paddingBottom: 32, gap: 14 },
   profileHeader: { marginBottom: 4 },
-  profileCard: { alignItems: 'center', backgroundColor: colors.white, borderRadius: 16, borderWidth: 1, borderColor: colors.line, padding: 18 },
-  profilePhoto: { width: 92, height: 92, borderRadius: 46, backgroundColor: colors.mint, borderWidth: 2, borderColor: '#D5E9DD' },
+  profileEyebrow: { color: colors.green, fontSize: 10, fontWeight: '800', letterSpacing: 1.2, marginBottom: 5 },
+  profileTitle: { color: colors.ink, fontSize: 26, lineHeight: 32, fontWeight: '800' },
+  profileSubtitle: { color: colors.muted, fontSize: 12, lineHeight: 18, marginTop: 3 },
+  profileCard: { backgroundColor: colors.white, borderRadius: 18, borderWidth: 1, borderColor: colors.line, padding: 16 },
+  profileHero: { flexDirection: 'row', alignItems: 'center', borderBottomWidth: 1, borderBottomColor: colors.line, paddingBottom: 16 },
+  profileAvatarWrap: { marginRight: 12 },
+  profileIdentity: { flex: 1, minWidth: 0 },
+  profilePhoto: { width: 74, height: 74, borderRadius: 37, backgroundColor: colors.mint, borderWidth: 2, borderColor: '#D5E9DD' },
   profilePhotoFallback: { alignItems: 'center', justifyContent: 'center' },
   profilePhotoInitial: { color: colors.greenDark, fontSize: 32, fontWeight: '800' },
-  profilePhotoUpdateButton: { minHeight: 34, justifyContent: 'center', paddingHorizontal: 10, marginTop: 6 },
-  profilePhotoUpdateText: { color: colors.green, fontSize: 11, fontWeight: '700' },
-  profileName: { color: colors.ink, fontSize: 20, fontWeight: '800', marginTop: 12, textAlign: 'center' },
-  profileRole: { color: colors.green, backgroundColor: colors.mint, borderRadius: 12, fontSize: 9, fontWeight: '800', letterSpacing: 0.8, marginTop: 7, overflow: 'hidden', paddingHorizontal: 10, paddingVertical: 5 },
-  profileDetails: { alignSelf: 'stretch', gap: 12, marginTop: 20 },
-  profileField: { backgroundColor: colors.canvas, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 11 },
+  profilePhotoUpdateButton: { minHeight: 34, justifyContent: 'center', alignItems: 'center', borderRadius: 9, backgroundColor: colors.mint, paddingHorizontal: 9, marginLeft: 8 },
+  profilePhotoUpdateText: { color: colors.green, fontSize: 10, fontWeight: '800' },
+  profileName: { color: colors.ink, fontSize: 18, lineHeight: 23, fontWeight: '800' },
+  profileRole: { alignSelf: 'flex-start', color: colors.green, backgroundColor: colors.mint, borderRadius: 12, fontSize: 9, fontWeight: '800', letterSpacing: 0.8, marginTop: 7, overflow: 'hidden', paddingHorizontal: 9, paddingVertical: 5 },
+  profileDetails: { alignSelf: 'stretch', gap: 10, marginTop: 14 },
+  profileField: { backgroundColor: colors.canvas, borderRadius: 11, paddingHorizontal: 13, paddingVertical: 12 },
   profileFieldLabel: { color: colors.muted, fontSize: 9, fontWeight: '800', letterSpacing: 0.7 },
   profileFieldValue: { color: colors.ink, fontSize: 13, fontWeight: '600', marginTop: 5 },
   profileInput: { color: colors.ink, fontSize: 14, minHeight: 34, paddingVertical: 4 },
   profileEditButton: { alignSelf: 'stretch', minHeight: 42, alignItems: 'center', justifyContent: 'center', borderRadius: 10, backgroundColor: colors.mint, marginTop: 16 },
   profileEditText: { color: colors.greenDark, fontSize: 12, fontWeight: '700' },
   profileEditHint: { alignSelf: 'stretch', color: colors.muted, fontSize: 11, lineHeight: 16, marginTop: 14, textAlign: 'center' },
+  notificationCard: { gap: 11, backgroundColor: colors.white, borderWidth: 1, borderColor: colors.line, borderRadius: 15, padding: 14 },
+  notificationCopy: { gap: 4 },
+  notificationTitle: { color: colors.ink, fontSize: 14, fontWeight: '800' },
+  notificationDescription: { color: colors.muted, fontSize: 12, lineHeight: 17 },
+  notificationButton: { minHeight: 44, alignItems: 'center', justifyContent: 'center', borderRadius: 10, backgroundColor: colors.green, paddingHorizontal: 14 },
+  notificationButtonText: { color: colors.white, fontSize: 13, fontWeight: '800' },
+  notificationSuccess: { color: colors.greenDark, fontSize: 12, lineHeight: 17 },
+  notificationError: { color: '#9F423A', fontSize: 12, lineHeight: 17 },
   profileEditActions: { flexDirection: 'row', gap: 9, marginTop: 4 },
   profileCancelButton: { flex: 1, minHeight: 42, alignItems: 'center', justifyContent: 'center', borderRadius: 10, backgroundColor: '#EEF1EF' },
   profileCancelText: { color: colors.ink, fontSize: 12, fontWeight: '700' },
@@ -2449,6 +3529,16 @@ const styles = StyleSheet.create({
   metricNoteAccent: { color: '#C5DFD0' },
   shopHero: { backgroundColor: colors.greenDark, borderRadius: 19, padding: 20, marginBottom: 13 },
   shopHeroTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  capacityAlert: { flexDirection: 'row', alignItems: 'flex-start', gap: 10, backgroundColor: '#FFF4E8', borderWidth: 1, borderColor: '#F2D5B6', borderRadius: 12, padding: 12, marginBottom: 13 },
+  capacityAlertDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: colors.orange, marginTop: 4 },
+  capacityAlertCopy: { flex: 1 },
+  capacityAlertTitle: { color: '#96551F', fontSize: 12, fontWeight: '800' },
+  capacityAlertText: { color: '#8A694B', fontSize: 11, lineHeight: 16, marginTop: 3 },
+  shopExportButton: { minHeight: 42, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7, borderRadius: 10, borderWidth: 1, borderColor: '#CDE5D7', backgroundColor: colors.mint, marginTop: -4, marginBottom: 14, paddingHorizontal: 12 },
+  addStallButton: { minHeight: 44, alignItems: 'center', justifyContent: 'center', borderRadius: 11, borderWidth: 1, borderColor: '#CDE5D7', backgroundColor: colors.mint, marginBottom: 14, paddingHorizontal: 14 },
+  addStallButtonText: { color: colors.greenDark, fontSize: 13, fontWeight: '800' },
+  shopExportIcon: { color: colors.green, fontSize: 17, fontWeight: '800' },
+  shopExportText: { color: colors.greenDark, fontSize: 11, fontWeight: '800' },
   heroEyebrow: { color: '#B1D0C0', fontSize: 10, letterSpacing: 1, fontWeight: '700' },
   heroShopName: { color: colors.white, fontSize: 21, fontWeight: '700', marginTop: 6 },
   heroIcon: { width: 40, height: 40, borderRadius: 13, backgroundColor: 'rgba(255,255,255,0.12)', justifyContent: 'center', alignItems: 'center' },
@@ -2460,22 +3550,41 @@ const styles = StyleSheet.create({
   progressTrack: { height: 6, backgroundColor: 'rgba(255,255,255,0.16)', borderRadius: 5, marginTop: 10, overflow: 'hidden' },
   progressFill: { height: 6, backgroundColor: '#E7B16F', borderRadius: 5 },
   heroCaption: { color: '#AAC9B8', fontSize: 9, letterSpacing: 1.2, fontWeight: '700', marginTop: 9 },
-  chartCard: { backgroundColor: colors.white, borderRadius: 16, padding: 17, marginBottom: 20, borderWidth: 1, borderColor: colors.line },
-  chartHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  chartTitle: { color: colors.ink, fontSize: 16, fontWeight: '700' },
-  chartSubtitle: { color: colors.muted, fontSize: 11, marginTop: 4 },
-  legend: { flexDirection: 'row', gap: 11 },
+  chartCard: { backgroundColor: colors.white, borderRadius: 19, padding: 16, marginBottom: 20, borderWidth: 1, borderColor: colors.line },
+  chartHeading: { gap: 7 },
+  chartHeadingText: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  chartTitle: { flex: 1, color: colors.ink, fontSize: 16, fontWeight: '800', letterSpacing: -0.2 },
+  chartLiveBadge: { flexDirection: 'row', alignItems: 'center', gap: 5, borderRadius: 12, backgroundColor: colors.mint, paddingHorizontal: 8, paddingVertical: 5 },
+  chartLiveDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: '#2A9A75' },
+  chartLiveText: { color: colors.green, fontSize: 8, fontWeight: '800', letterSpacing: 0.8 },
+  chartSubtitle: { color: colors.muted, fontSize: 11, lineHeight: 16 },
+  chartModeSwitch: { flexDirection: 'row', padding: 4, marginTop: 14, borderRadius: 12, backgroundColor: '#F1F5F2', borderWidth: 1, borderColor: colors.line },
+  chartModeButton: { flex: 1, minHeight: 34, justifyContent: 'center', alignItems: 'center', borderRadius: 9, paddingHorizontal: 6 },
+  chartModeButtonActive: { backgroundColor: colors.green },
+  chartModeText: { color: colors.muted, fontSize: 10, fontWeight: '700', textAlign: 'center' },
+  chartModeTextActive: { color: '#FFFFFF' },
+  chartLegend: { flexDirection: 'row', flexWrap: 'wrap', gap: 14, marginTop: 14, marginBottom: 8 },
   legendItem: { flexDirection: 'row', alignItems: 'center', gap: 4 },
   legendEntry: { width: 7, height: 7, borderRadius: 3, backgroundColor: colors.green },
-  legendExit: { width: 7, height: 7, borderRadius: 3, backgroundColor: '#D9A16B' },
-  legendText: { color: colors.muted, fontSize: 10 },
-  chartBars: { height: 137, flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between', marginTop: 12 },
-  chartColumn: { flex: 1, alignItems: 'center', justifyContent: 'flex-end' },
-  barPair: { height: 100, flexDirection: 'row', alignItems: 'flex-end', gap: 3 },
-  bar: { width: 8, borderTopLeftRadius: 4, borderTopRightRadius: 4 },
+  legendExit: { width: 7, height: 7, borderRadius: 3, backgroundColor: '#D96B62' },
+  legendText: { color: colors.muted, fontSize: 9 },
+  chartGraph: { flexDirection: 'row', marginTop: 3 },
+  chartAxis: { width: 30, height: 112, justifyContent: 'space-between', paddingRight: 7 },
+  chartAxisLabel: { color: '#8C9991', fontSize: 9, lineHeight: 11, textAlign: 'right' },
+  chartPlot: { flex: 1, position: 'relative' },
+  chartGridLine: { position: 'absolute', left: 0, right: 0, height: 1, backgroundColor: '#E8EEEA' },
+  chartGridTop: { top: 0 },
+  chartGridMiddle: { top: 56 },
+  chartGridBottom: { top: 111 },
+  chartBars: { height: 112, flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between' },
+  chartColumn: { position: 'relative', flex: 1, height: 112, alignItems: 'center', justifyContent: 'flex-end' },
+  barPair: { height: 112, flexDirection: 'row', alignItems: 'flex-end', gap: 1 },
+  bar: { width: 5, borderTopLeftRadius: 3, borderTopRightRadius: 3 },
+  netFlowBar: { position: 'absolute', width: 5, left: '50%', marginLeft: -2.5, borderRadius: 3 },
   barEntry: { backgroundColor: colors.green },
-  barExit: { backgroundColor: '#D9A16B' },
-  chartLabel: { color: '#87938C', fontSize: 9, marginTop: 8, maxWidth: 34 },
+  barExit: { backgroundColor: '#D96B62' },
+  chartLabels: { flexDirection: 'row', marginTop: 7 },
+  chartLabel: { flex: 1, color: '#87938C', fontSize: 8, textAlign: 'center' },
   chartEmpty: { height: 105, justifyContent: 'center', alignItems: 'center' },
   sectionHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 6, marginBottom: 10 },
   sectionTitle: { color: colors.ink, fontSize: 17, fontWeight: '700', letterSpacing: -0.25 },
@@ -2488,6 +3597,22 @@ const styles = StyleSheet.create({
   shopInfo: { flex: 1 },
   shopName: { color: colors.ink, fontSize: 13, fontWeight: '600' },
   shopCode: { color: colors.muted, fontSize: 10, marginTop: 4, letterSpacing: 0.1 },
+  savedLeadToolbar: { gap: 8, marginBottom: 10 },
+  savedLeadSearch: { backgroundColor: colors.white, borderWidth: 1, borderColor: colors.line, borderRadius: 12, paddingHorizontal: 12, paddingVertical: 9, color: colors.ink, fontSize: 12 },
+  savedLeadFilters: { flexDirection: 'row', flexWrap: 'wrap', gap: 7 },
+  savedLeadFilterChip: { borderWidth: 1, borderColor: colors.line, backgroundColor: colors.white, borderRadius: 14, paddingHorizontal: 11, paddingVertical: 5 },
+  savedLeadFilterChipActive: { borderColor: colors.green, backgroundColor: colors.mint },
+  savedLeadFilterText: { color: colors.muted, fontSize: 10, fontWeight: '700' },
+  savedLeadFilterTextActive: { color: colors.green },
+  savedLeadCard: { paddingVertical: 12, gap: 8 },
+  savedLeadTop: { flexDirection: 'row', alignItems: 'center', gap: 11 },
+  savedLeadName: { color: colors.ink, fontSize: 13, fontWeight: '700' },
+  savedLeadCompany: { color: colors.green, fontSize: 10, fontWeight: '600', marginTop: 2 },
+  savedLeadBody: { paddingLeft: 43, gap: 3 },
+  savedLeadContact: { color: colors.ink, fontSize: 11 },
+  savedLeadDetails: { color: '#7D8B83', fontSize: 10, marginTop: 1 },
+  savedLeadNotes: { color: colors.muted, fontSize: 10, fontStyle: 'italic', marginTop: 2 },
+  savedLeadError: { color: colors.red, fontSize: 12, paddingVertical: 16 },
   occupancyPill: { backgroundColor: colors.mint, paddingHorizontal: 9, paddingVertical: 5, borderRadius: 8 },
   occupancyText: { color: colors.green, fontSize: 10, fontWeight: '800' },
   cameraRow: { flexDirection: 'row', alignItems: 'center', minHeight: 65, gap: 11 },
@@ -2519,15 +3644,60 @@ const styles = StyleSheet.create({
   customerEmail: { color: colors.muted, fontSize: 11, marginTop: 5 },
   customerBiometrics: { color: colors.green, fontSize: 10, lineHeight: 15, marginTop: 8 },
   customerRegistered: { color: colors.muted, fontSize: 9, lineHeight: 14, marginTop: 4 },
-  customerPhoto: { width: 68, height: 84, borderRadius: 10, backgroundColor: colors.mint, borderWidth: 2, borderColor: '#D5E9DD' },
+  customerPhoto: { width: 68, height: 68, borderRadius: 16, backgroundColor: colors.mint, borderWidth: 2, borderColor: '#D5E9DD' },
   customerPhotoFallback: { alignItems: 'center', justifyContent: 'center' },
   customerPhotoFallbackText: { color: colors.greenDark, fontSize: 28, fontWeight: '800' },
+  customerProfileActions: { flexDirection: 'row', gap: 9, marginTop: 13 },
+  customerEditProfileButton: { flex: 1, minHeight: 38, alignItems: 'center', justifyContent: 'center', borderRadius: 9, backgroundColor: '#5744E8' },
+  customerEditProfileText: { color: colors.white, fontSize: 10, fontWeight: '800' },
+  customerDeleteAccountButton: { flex: 1, minHeight: 38, alignItems: 'center', justifyContent: 'center', borderRadius: 9, borderWidth: 1, borderColor: '#F1D4CE', backgroundColor: '#FFF2EF' },
+  customerDeleteAccountText: { color: '#9F423A', fontSize: 10, fontWeight: '800' },
   customerStatsRow: { flexDirection: 'row', gap: 9, marginTop: 14 },
   customerStatCard: { flex: 1, backgroundColor: colors.canvas, borderRadius: 10, paddingHorizontal: 11, paddingVertical: 10 },
   customerStatLabel: { color: colors.muted, fontSize: 8, letterSpacing: 0.6, fontWeight: '800' },
   customerStatValue: { color: colors.green, fontSize: 22, fontWeight: '800', marginTop: 5 },
   customerCheckInValue: { color: '#2A9A75' },
-  customerSectionTabs: { gap: 9, paddingBottom: 8, borderBottomWidth: 1, borderBottomColor: colors.line },
+  customerCheckedInBanner: { backgroundColor: colors.mint, borderWidth: 1, borderColor: '#BFE6D2', borderRadius: 11, paddingHorizontal: 12, paddingVertical: 10 },
+  customerCheckedInText: { color: colors.greenDark, fontSize: 9, lineHeight: 14, fontWeight: '600' },
+  customerSelectedPass: { backgroundColor: '#F7F5FF', borderWidth: 1, borderColor: '#DCD4FF', borderRadius: 13, padding: 12, gap: 11 },
+  customerSelectedPassInfo: { flex: 1 },
+  customerSelectedPassMeta: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+  customerSelectedPassBadge: { color: colors.green, backgroundColor: colors.mint, borderRadius: 10, paddingHorizontal: 8, paddingVertical: 4, fontSize: 7, fontWeight: '800' },
+  customerSelectedPassCode: { color: colors.muted, fontSize: 8 },
+  customerSelectedPassName: { color: colors.ink, fontSize: 14, fontWeight: '800', marginTop: 7 },
+  customerSelectedPassDates: { color: colors.muted, fontSize: 9, marginTop: 5 },
+  customerBrowseExhibitionsButton: { minHeight: 38, justifyContent: 'center', alignItems: 'center', borderRadius: 9, backgroundColor: '#5744E8', paddingHorizontal: 10 },
+  customerBrowseExhibitionsText: { color: colors.white, fontSize: 9, fontWeight: '800', textAlign: 'center' },
+  customerExhibitionPanel: { backgroundColor: colors.white, borderRadius: 15, borderWidth: 1, borderColor: colors.line, padding: 14 },
+  customerExhibitionHeader: { flexDirection: 'row', alignItems: 'flex-start', gap: 8, marginBottom: 12 },
+  customerExhibitionHeadingCopy: { flex: 1 },
+  customerExhibitionTitle: { color: colors.ink, fontSize: 17, fontWeight: '800' },
+  customerAvailableBadge: { borderWidth: 1, borderColor: '#B9EAF1', backgroundColor: '#EFFBFC', borderRadius: 12, paddingHorizontal: 10, paddingVertical: 6 },
+  customerAvailableBadgeText: { color: '#087F91', fontSize: 10, fontWeight: '700' },
+  customerExhibitionSubtitle: { color: colors.muted, fontSize: 10, lineHeight: 15, marginTop: 4 },
+  customerExhibitionCard: { backgroundColor: '#FBFCFE', borderWidth: 1, borderColor: colors.line, borderRadius: 13, padding: 13, marginTop: 10 },
+  customerExhibitionCardSelected: { backgroundColor: '#F6F4FF', borderColor: '#6558F5' },
+  customerExhibitionMetaRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 10 },
+  customerExhibitionCode: { color: '#5744E8', backgroundColor: '#F2EFFF', borderWidth: 1, borderColor: '#DCD4FF', borderRadius: 5, paddingHorizontal: 8, paddingVertical: 4, fontSize: 9, fontWeight: '800' },
+  customerExhibitionStatus: { backgroundColor: '#EEF2F5', borderRadius: 5, paddingHorizontal: 8, paddingVertical: 5 },
+  customerExhibitionStatusSelected: { backgroundColor: colors.mint, borderWidth: 1, borderColor: '#BFE6D2', borderRadius: 12 },
+  customerExhibitionStatusText: { color: colors.muted, fontSize: 8, fontWeight: '700' },
+  customerExhibitionStatusTextSelected: { color: colors.green },
+  customerExhibitionName: { color: colors.ink, fontSize: 15, fontWeight: '800' },
+  customerExhibitionVenue: { color: colors.muted, fontSize: 10, marginTop: 4 },
+  customerExhibitionDateRow: { flexDirection: 'row', alignItems: 'center', gap: 7, borderTopWidth: 1, borderTopColor: colors.line, marginTop: 10, paddingTop: 10 },
+  customerExhibitionCalendar: { color: '#2A9A75', fontSize: 14 },
+  customerExhibitionDates: { color: colors.muted, fontSize: 10 },
+  customerExhibitionButton: { minHeight: 42, justifyContent: 'center', alignItems: 'center', borderRadius: 10, backgroundColor: '#5744E8', paddingHorizontal: 12, marginTop: 12 },
+  customerExhibitionButtonSelected: { backgroundColor: colors.mint, borderWidth: 1, borderColor: '#BFE6D2' },
+  customerExhibitionButtonLoading: { opacity: 0.75 },
+  customerExhibitionButtonText: { color: colors.white, fontSize: 11, fontWeight: '800', textAlign: 'center' },
+  customerExhibitionButtonTextSelected: { color: colors.greenDark },
+  customerExhibitionSuccess: { color: colors.greenDark, backgroundColor: colors.mint, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8, fontSize: 10, lineHeight: 15, marginBottom: 5 },
+  customerExhibitionError: { color: '#9F423A', backgroundColor: '#FFF2EF', borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8, fontSize: 10, lineHeight: 15, marginBottom: 5 },
+  customerNoExhibitions: { alignItems: 'center', borderWidth: 1, borderColor: colors.line, borderRadius: 12, marginTop: 10, padding: 16 },
+  customerNoExhibitionsText: { color: colors.muted, fontSize: 11, textAlign: 'center' },
+  customerSectionTabs: { gap: 9, paddingHorizontal: 9, paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: colors.line, backgroundColor: colors.white },
   customerSectionTab: { minHeight: 38, flexDirection: 'row', alignItems: 'center', gap: 7, borderRadius: 12, backgroundColor: '#EEF2F5', paddingHorizontal: 12 },
   customerSectionTabActive: { backgroundColor: '#5744E8' },
   customerSectionTabIcon: { color: colors.muted, fontSize: 14, fontWeight: '700' },
@@ -2543,8 +3713,6 @@ const styles = StyleSheet.create({
   customerActivityActions: { flexDirection: 'row', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 8 },
   customerRefreshButton: { minWidth: 86, minHeight: 38, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', borderRadius: 9, backgroundColor: '#EEF2F5', paddingHorizontal: 12 },
   customerRefreshText: { color: colors.ink, fontSize: 11, fontWeight: '700' },
-  customerDeleteButton: { minHeight: 38, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#F1D4CE', backgroundColor: '#FFF2EF', borderRadius: 9, paddingHorizontal: 11 },
-  customerDeleteText: { color: '#9F423A', fontSize: 11, fontWeight: '700' },
   customerActionDisabled: { opacity: 0.55 },
   customerVisitHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6, paddingTop: 13, paddingBottom: 9 },
   customerVisitHeadingText: { color: colors.greenDark, fontSize: 9, letterSpacing: 0.9, fontWeight: '800' },

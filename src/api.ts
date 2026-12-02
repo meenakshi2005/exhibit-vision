@@ -19,15 +19,29 @@ export function apiAssetUrl(path: string): string {
   return /^https?:\/\//i.test(path) ? path : `${API_URL}/${path.replace(/^\/+/, '')}`;
 }
 
-export type UserRole = 'admin' | 'superadmin' | 'customer';
+export type UserRole = 'admin' | 'superadmin' | 'customer' | 'brand_owner' | string;
 export type CameraType = 'ENTRY' | 'EXIT';
 export type CameraStatus = 'ONLINE' | 'OFFLINE' | 'ERROR';
+
+export function isStallOwnerRole(role?: string | null): boolean {
+  if (!role) return false;
+  const normalized = role.toLowerCase().trim();
+  return (
+    normalized === 'admin' ||
+    normalized === 'brand_owner' ||
+    normalized === 'stall_owner' ||
+    normalized === 'owner' ||
+    normalized.includes('owner') ||
+    normalized.includes('admin')
+  ) && normalized !== 'superadmin';
+}
 
 export interface Session {
   access_token: string;
   token_type?: string;
   role: UserRole;
   shop_id?: number | null;
+  brand_id?: number | null;
   email: string;
   full_name: string;
   user_id?: number | null;
